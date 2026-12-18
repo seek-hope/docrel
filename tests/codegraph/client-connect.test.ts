@@ -468,16 +468,29 @@ describe('isAvailable', () => {
   });
 
   it('closes a partially connected client and transport after connect failure', async () => {
-    sdkMock.connectImpl.current = () => Promise.reject(new Error('handshake failed'));
-    sdkMock.lastClient = null;
-    sdkMock.lastTransport = null;
-    vi.mocked(fs.statSync).mockImplementation(fsMock.realStatSync);
-    const cg = new CodegraphClient('codegraph');
-    poke(cg)._preflightResult = null;
-    await expect(cg.isAvailable()).resolves.toBe(false);
-    expect(sdkMock.lastClient!.close).toHaveBeenCalled();
-    expect(sdkMock.lastTransport!.close).toHaveBeenCalled();
-    expect(poke(cg).transports.size).toBe(0);
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'docrelay-cg-probe-'));
+    const binDir = path.join(tmpDir, '.npm', 'bin');
+    const savedPath = process.env.PATH;
+    try {
+      fs.mkdirSync(binDir, { recursive: true });
+      fs.writeFileSync(path.join(binDir, 'codegraph'), '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      process.env.PATH = `${binDir}${path.delimiter}${savedPath ?? ''}`;
+      sdkMock.connectImpl.current = () => Promise.reject(new Error('handshake failed'));
+      sdkMock.lastClient = null;
+      sdkMock.lastTransport = null;
+      vi.mocked(fs.statSync).mockImplementation(fsMock.realStatSync);
+      const cg = new CodegraphClient('codegraph');
+      poke(cg)._preflightResult = null;
+      await expect(cg.isAvailable()).resolves.toBe(false);
+      expect(sdkMock.lastClient).not.toBeNull();
+      expect(sdkMock.lastClient!.close).toHaveBeenCalled();
+      expect(sdkMock.lastTransport!.close).toHaveBeenCalled();
+      expect(poke(cg).transports.size).toBe(0);
+    } finally {
+      if (savedPath === undefined) delete process.env.PATH;
+      else process.env.PATH = savedPath;
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
   });
 
   it('closes and discards the client when connect fails', async () => {
