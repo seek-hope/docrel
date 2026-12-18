@@ -1,18 +1,16 @@
 # DocRelay documentation-health check for GitLab CI.
 #
 # Copy these jobs into your .gitlab-ci.yml (or `include:` this file).
-# Prerequisite: commit your .docrelay/config.yaml so CI can load it.
-# The DocRelay database lives in .git/, which GitLab always clones fresh,
-# so each job starts with a clean scan — no cache needed.
+# Prerequisite: commit .docrelay/config.yaml and .docrelay/baseline.json.
+# The SQLite database is local; CI reconstructs observations from source and
+# compares them with the accepted baseline, so no database cache is needed.
 
 docrelay:check:
   stage: test
   image: node:22
   script:
     - npm install --global doc-relay
-    - doc-relay scan
-    # Fails the pipeline when any documentation is stale.
-    - doc-relay check --strict
+    - doc-relay check --strict --fresh
   rules:
     - if: $CI_PIPELINE_SOURCE == "merge_request_event"
     - if: $CI_COMMIT_BRANCH == $CI_DEFAULT_BRANCH
@@ -25,9 +23,8 @@ docrelay:badge:
   image: node:22
   script:
     - npm install --global doc-relay
-    - doc-relay scan
     - mkdir -p public
-    - doc-relay check --format shields > public/docs-badge.json
+    - doc-relay check --fresh --format shields > public/docs-badge.json
   artifacts:
     paths:
       - public

@@ -18,8 +18,8 @@ reference the modified code.
 ### Available MCP Tools
 | Tool | Purpose |
 |------|---------|
-| `docrelay_status` | Overall health dashboard (symbols, docs, sync %) |
-| `docrelay_check` | Find stale documentation sections |
+| `docrelay_status` | Coverage and sync dashboard (strong links, monitored docs) |
+| `docrelay_check` | Verify current docs against the accepted baseline |
 | `docrelay_impact` | Show docs affected by changed files |
 | `docrelay_sync` | Sync docs for a specific symbol |
 | `docrelay_link` | Create or delete symbol-to-doc mappings |
@@ -30,8 +30,9 @@ reference the modified code.
 ```
 docrelay status              # Health dashboard
 docrelay check               # Find stale docs
-docrelay check --strict      # Exit 1 if any stale docs
+docrelay check --strict --fresh # Scan worktree; verify accepted baseline
 docrelay impact src/foo.ts   # What docs are affected?
-docrelay sync --symbol <id>  # Sync docs for a symbol
-docrelay scan                # Rescan codebase
+docrelay sync --all-stale    # Mechanical updates, then review prose
+docrelay ack --all           # Accept reviewed accurate sections
+docrelay scan                # Rescan without advancing the baseline
 ```

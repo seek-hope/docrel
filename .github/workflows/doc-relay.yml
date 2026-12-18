@@ -30,11 +30,8 @@ jobs:
       - name: Initialize DocRelay
         run: node dist/cli.js init --no-hooks
 
-      - name: Scan codebase
-        run: node dist/cli.js scan
-
-      - name: Check documentation health
-        run: node dist/cli.js check --strict --format ci
+      - name: Check current worktree against accepted baseline
+        run: node dist/cli.js check --strict --fresh --format ci
 
       - name: Impact analysis (changed files)
         run: |

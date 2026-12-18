@@ -97,6 +97,19 @@ describe('syncSymbol — inline auto_update', () => {
     expect(getDocSection(db, docId)!.status).toBe('in_sync');
   });
 
+  it('updates inline params after a real signature change even when disk matches the post-scan DB', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'src', 'auth.ts'), AUTH_TS.replace(OLD_SIG, NEW_SIG));
+    const docId = linkInlineDoc();
+    db.prepare(
+      "INSERT INTO changelog (symbol_id, change_type, old_sig, new_sig, affected_docs, sync_status) VALUES (?, 'signature_changed', ?, ?, ?, 'pending')",
+    ).run(sym, OLD_SIG, NEW_SIG, JSON.stringify([docId]));
+    const result = await syncSymbol(db, makeConfig(), sym, tmpDir);
+    expect(result.docsUpdated).toContain('src/auth.ts');
+    expect(result.warnings.some((warning) => warning.includes('implementation changed without a signature change'))).toBe(false);
+    const content = fs.readFileSync(path.join(tmpDir, 'src', 'auth.ts'), 'utf8');
+    expect(content).toContain('@param pass');
+  });
+
   it('uses a fresh codegraph query for the current signature when available', async () => {
     const docId = linkInlineDoc();
     const getSymbolSignature = vi.fn(async () => OLD_SIG);
@@ -225,6 +238,19 @@ describe('syncSymbol — standalone auto_update write paths', () => {
     ).run(sym, OLD_SIG, NEW_SIG);
   }
 
+  it('never rewrites or marks a weak fuzzy mapping as updated', async () => {
+    const original = '## auth\n\n`login(user: string): boolean`\n';
+    fs.writeFileSync(path.join(tmpDir, 'docs', 'api.md'), original);
+    const docId = linkStandaloneDoc();
+    db.prepare('UPDATE mappings SET confidence = 0.6 WHERE symbol_id = ? AND doc_id = ?').run(sym, docId);
+    recordOldSig();
+    const result = await syncSymbol(db, makeConfig(), sym, tmpDir);
+    expect(result.docsUpdated).toHaveLength(0);
+    expect(result.docsStaled).toHaveLength(0);
+    expect(fs.readFileSync(path.join(tmpDir, 'docs', 'api.md'), 'utf-8')).toBe(original);
+    expect(getDocSection(db, docId)?.status).toBe('stale');
+  });
+
   it('surgically replaces the documented signature using the changelog old text', async () => {
     fs.writeFileSync(
       path.join(tmpDir, 'docs', 'api.md'),
@@ -292,10 +318,8 @@ describe('syncSymbol — standalone auto_update write paths', () => {
     expect(getDocSection(db, docId)!.status).toBe('stale');
   });
 
-  it('records a sync when an agent already rewrote the section (hash accounting)', async () => {
-    // Section already shows the NEW signature — old text is gone, so surgical
-    // replacement finds nothing, but the hash differs from the DB record.
-    const sectionContent = '## auth\n\n`export function login(user: string, pass: string): boolean`\n\nUpdated by an agent.\n';
+  it('records externally updated signature content without implicitly accepting its prose', async () => {
+    const sectionContent = '## auth\n\n`login(user: string, pass: string): boolean`\n\nUpdated by an agent.\n';
     fs.writeFileSync(path.join(tmpDir, 'docs', 'api.md'), sectionContent, 'utf-8');
     const docId = linkStandaloneDoc();
     db.prepare("UPDATE doc_sections SET content_hash = 'stale-hash' WHERE id = ?").run(docId);
@@ -304,13 +328,15 @@ describe('syncSymbol — standalone auto_update write paths', () => {
     const result = await syncSymbol(db, makeConfig(), sym, tmpDir);
 
     expect(result.errors).toHaveLength(0);
-    expect(result.docsUpdated).toContain('docs/api.md');
+    expect(result.docsChecked).toContain('docs/api.md');
+    expect(result.docsUpdated).not.toContain('docs/api.md');
+    expect(result.updatedDocIds).toHaveLength(0);
     const doc = getDocSection(db, docId)!;
-    expect(doc.status).toBe('in_sync');
+    expect(doc.status).toBe('stale');
     expect(doc.content_hash).toBe(contentHash(sectionContent));
   });
 
-  it('transitions stale → in_sync when content matches and the file was modified', async () => {
+  it('keeps unchanged prose stale regardless of file modification time', async () => {
     const sectionContent = '## auth\n\nAlready accurate docs.\n';
     const docPath = path.join(tmpDir, 'docs', 'api.md');
     fs.writeFileSync(docPath, sectionContent, 'utf-8');
@@ -324,11 +350,11 @@ describe('syncSymbol — standalone auto_update write paths', () => {
     const result = await syncSymbol(db, makeConfig(), sym, tmpDir);
 
     expect(result.errors).toHaveLength(0);
-    expect(result.docsChecked).toContain('docs/api.md');
-    expect(getDocSection(db, docId)!.status).toBe('in_sync');
+    expect(result.docsChecked).toHaveLength(0);
+    expect(getDocSection(db, docId)!.status).toBe('stale');
   });
 
-  it('recovers an agent-fixed stale doc even when a scan ran between edit and sync', async () => {
+  it('requires acknowledgement after a prose-only standalone edit', async () => {
     // Regression: ingest used to bump updated_at on every re-observation,
     // so a scan between the agent's edit and sync made the mtime-recovery
     // unsatisfiable (file mtime < scan time = updated_at) and the doc was
@@ -353,8 +379,9 @@ describe('syncSymbol — standalone auto_update write paths', () => {
     const result = await syncSymbol(db, makeConfig(), sym, tmpDir);
 
     expect(result.errors).toHaveLength(0);
-    expect(result.docsChecked).toContain('docs/api.md');
-    expect(getDocSection(db, docId)!.status).toBe('in_sync');
+    expect(result.docsChecked).toHaveLength(0);
+    expect(result.warnings.some((warning) => warning.includes('could not locate documented signature text'))).toBe(true);
+    expect(getDocSection(db, docId)!.status).toBe('stale');
   });
 
   it('stays stale when content matches but the file was never rewritten', async () => {

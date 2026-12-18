@@ -9,8 +9,8 @@ import { loadConfig, validateConfig } from './utils/config.js';
 import { CodegraphClient } from './codegraph/client.js';
 import type { SymbolExtractor } from './extractors/interface.js';
 import { docrelayStatus } from './tools/status.js';
-import { docrelayCheck, formatCheckMarkdown, formatCheckCI, formatCheckShields } from './tools/check.js';
-import { docrelayImpact, formatImpactMarkdown } from './tools/impact.js';
+import { docrelayCheck, filterCheckReport, formatCheckMarkdown, formatCheckCI, formatCheckShields } from './tools/check.js';
+import { docrelayImpact, formatImpactMarkdown, formatImpactCI } from './tools/impact.js';
 import { docrelayLink, docrelayConfirm, docrelayReject } from './tools/link.js';
 import { installHooks, prepareCommitMsg } from './git/hooks.js';
 import { exportMappingsJson } from './db/mappings.js';
@@ -27,12 +27,14 @@ import {
   createExtractor,
   scanWithFallback,
   isProjectInitialized as isProjectInitializedSupport,
+  findProjectRoot,
   runDocsPipeline,
   refreshMappingsExportIfPresent,
 } from './cli-support.js';
+import { restoreBaselineDecisions } from './sync/baseline.js';
 
 const program = new Command();
-const projectRoot = process.env.DOCRELAY_PROJECT_ROOT ?? process.cwd();
+const projectRoot = findProjectRoot();
 
 /** Safe error message: handles null, undefined, string, and non-Error throws.
  *  Sanitizes absolute filesystem paths to prevent information disclosure. */
@@ -130,7 +132,7 @@ program
   .command('init')
   .description('Initialize DocRelay in the current project (config + DB + hooks + agent + scan)')
   .option('--no-hooks', 'Skip installing git hooks')
-  .option('--no-scan', 'Skip scanning the codebase (requires codegraph)')
+  .option('--no-scan', 'Skip the initial code and documentation scan')
   .option('--no-integrate', 'Skip auto-detecting and configuring your AI coding agent')
   .option('--force', 'Overwrite existing config and hooks')
   .action(async (opts) => {
@@ -159,6 +161,10 @@ doc_dirs:
   - docs
   - README.md
 
+# Generator-backed reference docs and architecture/ADR paths (optional)
+generated_docs: []
+architecture_docs: []
+
 # Code directories — each is scanned recursively for symbols
 code_dirs:
   - src
@@ -169,15 +175,15 @@ code_dirs:
 #   prompt       — suggest changes but don't apply them
 #   ignore       — skip this doc type entirely
 strategies:
-  inline: auto_update       # docstrings in source code
-  standalone: auto_update   # markdown docs
+  inline: auto_update       # mechanical docstring/signature updates
+  standalone: auto_update   # exact documented-signature replacements
   generated: auto_update    # TypeDoc / OpenAPI / generated docs
   architecture: mark_stale  # architecture decision records
 
 # Optional: Codegraph integration for richer symbol data
 # codegraph:
 #   command: codegraph      # path or binary name
-#   maxFiles: 20            # max files per explore call
+#   maxFiles: 50            # deprecated; enumeration reads the index directly
 `;
         fs.writeFileSync(configPath, defaultConfig, 'utf-8');
         steps.push(`${opts.force && existedBefore ? 'Overwrote' : 'Created'} .docrelay/config.yaml`);
@@ -241,23 +247,18 @@ strategies:
 program
   .command('health')
   .description('Run a comprehensive system health check')
-  .option('--format <format>', 'Output format: json or markdown', 'markdown')
+  .option('--format <format>', 'Output format: json, markdown, or ci', 'markdown')
   .action(async (opts) => {
     try {
       await ensureContext();
-      const { docrelayHealth } = await import('./tools/health.js');
-      const report = await docrelayHealth(db, projectRoot, () => extractor.isAvailable(), DOCRELAY_VERSION);
+      const { docrelayHealth, formatHealthCI, formatHealthMarkdown } = await import('./tools/health.js');
+      const report = await docrelayHealth(db, projectRoot, () => codegraph.isAvailable(), DOCRELAY_VERSION);
       if (opts.format === 'json') {
         console.log(JSON.stringify(report, null, 2));
+      } else if (opts.format === 'ci') {
+        process.stdout.write(formatHealthCI(report));
       } else {
-        console.log(`## DocRelay Health — ${report.healthy ? '√ Healthy' : '× Unhealthy'}`);
-        console.log(`_${report.summary}_`);
-        console.log('');
-        for (const c of report.checks) {
-          const icon = c.status === 'ok' ? '√' : c.status === 'degraded' ? '!' : '×';
-          const latency = c.latencyMs !== undefined ? ` (${c.latencyMs}ms)` : '';
-          console.log(`${icon} **${c.name}** — ${c.message}${latency}`);
-        }
+        console.log(formatHealthMarkdown(report));
       }
       if (!report.healthy) exit(1);
     } catch (err: any) {
@@ -290,7 +291,12 @@ program
         console.log(`## DocRelay Status
 - Symbols: ${status.totalSymbols}
 - Linked: ${status.linkedSymbols} (${status.linkedPercentage}%)
+- Strongly linked: ${status.stronglyLinkedSymbols} (${status.stronglyLinkedPercentage}%)
+- Monitored docs: ${status.monitoredDocs}/${status.totalDocs} (${status.monitoredDocPercentage}%)
+- Monitored standalone: ${status.docCoverage.standalone.monitored}/${status.docCoverage.standalone.total} (${status.docCoverage.standalone.monitoredPercentage}%)
+- Monitored inline: ${status.docCoverage.inline.monitored}/${status.docCoverage.inline.total} (${status.docCoverage.inline.monitoredPercentage}%)
 - Docs in sync: ${status.syncedDocs}/${status.totalDocs} (${status.syncPercentage}%)
+- Baseline: ${status.verification ?? 'local_only'}${status.baselineDrift ? ` (${status.baselineDrift} drift)` : ''}
 - Pending changes: ${status.pendingChanges}${watchLines.length > 0 ? '\n' + watchLines.join('\n') : ''}`);
       } else {
         console.log(JSON.stringify(status, null, 2));
@@ -303,14 +309,33 @@ program
 
 program
   .command('check')
-  .description('Check for stale documentation')
+  .description('Verify documentation against the durable accepted baseline (use --fresh for current worktree)')
   .option('--strict', 'Exit with code 1 if any docs are stale', false)
   .option('--file <file>', 'Check only a specific file')
+  .option('--fresh', 'Scan current code and docs before checking (required by git hooks and recommended in CI)')
+  .option('--accept', 'Accept a clean, fully reviewed working tree as the new committed baseline')
   .option('--format <format>', 'Output format: json, markdown, ci, or shields', 'json')
   .action(async (opts) => {
     try {
       await ensureContext({ infraExitCode: 2 });
-      const report = docrelayCheck(db);
+      let observedIds: Set<string> | undefined;
+      let observedDocIds: Set<string> | undefined;
+      if (opts.fresh || opts.accept) {
+        const scanExtractor = extractor;
+        const report = await scanWithFallback(scanExtractor, db, config, projectRoot, true);
+        const pipeline = await runDocsPipeline(db, config, projectRoot, undefined, report.scannedIds);
+        if (report.failedDirs.length > 0 || pipeline.docs.failedFiles.length > 0 || !pipeline.docs.complete || !report.complete || !report.observedIds) {
+          console.error(JSON.stringify({
+            passed: false, staleDocs: [], verification: 'failed', baselineRequired: true,
+            summary: `Fresh verification could not complete: ${report.failedDirs.length} code director(ies) and ${pipeline.docs.failedFiles.length} doc file(s) failed to scan.`,
+            error: 'Fresh scan incomplete — fix extractor/read failures and retry.',
+          }, null, 2));
+          exit(2);
+        }
+        observedIds = new Set(report.observedIds);
+        observedDocIds = new Set([...(pipeline.docs.observedIds ?? []), ...(report.observedInlineDocIds ?? [])]);
+      }
+      const report = docrelayCheck(db, { projectRoot, verify: true, accept: Boolean(opts.accept), observedIds, observedDocIds });
       // If the database query itself failed, report.error is set — treat
       // this as a hard failure regardless of staleDoc count or output format.
       if (report.error) {
@@ -319,26 +344,7 @@ program
         console.error('DocRelay check failed:', report.error);
         exit(2);
       }
-      let filtered = report.staleDocs;
-      let filteredPassed = report.passed;
-      let filteredSummary = report.summary;
-      if (opts.file) {
-        filtered = report.staleDocs.filter((d) => d.file === opts.file);
-        // Recompute passed based on filtered results — do not use the
-        // unfiltered report.passed which may be false due to stale docs
-        // in other files.
-        filteredPassed = !opts.strict || filtered.length === 0;
-        // Recompute summary to match the filtered staleDocs array so the
-        // output is not misleading (e.g., "5 stale across 3 files" when
-        // the user filtered to a single file with 1 stale doc).
-        const filteredFiles = [...new Set(filtered.map((d: { file: string }) => d.file))];
-        filteredSummary = filtered.length === 0
-          ? 'All documentation in sync.'
-          : `${filtered.length} doc section(s) stale across ${filteredFiles.length} file(s): ${filteredFiles.join(', ')}`;
-      }
-      const outputReport = opts.file
-        ? { ...report, passed: filteredPassed, summary: filteredSummary, staleDocs: filtered }
-        : { ...report, passed: filteredPassed, staleDocs: filtered };
+      const outputReport = opts.file ? filterCheckReport(report, opts.file) : report;
 
       if (opts.format === 'markdown') {
         console.log(formatCheckMarkdown(outputReport));
@@ -349,7 +355,10 @@ program
       } else {
         console.log(JSON.stringify(outputReport, null, 2));
       }
-      if (opts.strict && filtered.length > 0) {
+      if (opts.strict && !outputReport.passed) {
+        if (outputReport.verification === 'baseline_missing') {
+          console.error('DocRelay: establish and commit the baseline with `doc-relay check --accept` after reviewing the initial scan.');
+        }
         exit(1);
       }
     } catch (err: any) {
@@ -366,18 +375,23 @@ program
   .command('ack')
   .description('Acknowledge stale doc sections as accurate after manual review — sets status back to in_sync')
   .option('--doc <id|file#anchor>', 'Doc section ID, file#anchor, or unique anchor to acknowledge')
+  .option('--removed <id|file#anchor>', 'Accept removal of a doc section and its reviewed code relationships')
   .option('--all', 'Acknowledge ALL stale doc sections', false)
   .action(async (opts) => {
     try {
       await ensureContext();
-      if (!opts.all && !opts.doc) {
-        console.error('Error: --doc <id> is required (or use --all)');
+      if (!opts.all && !opts.doc && !opts.removed) {
+        console.error('Error: --doc <id>, --removed <id>, or --all is required');
+        exit(1);
+      }
+      if (opts.doc && opts.removed) {
+        console.error('Error: --doc and --removed are mutually exclusive');
         exit(1);
       }
       // Lazy-loaded: keeps the ack module out of the startup path for every
       // other command, matching the sync engine pattern above.
       const { docrelayAck } = await import('./tools/ack.js');
-      const report = docrelayAck(db, { docId: opts.doc, all: Boolean(opts.all) });
+      const report = docrelayAck(db, { docId: opts.doc, removedId: opts.removed, all: Boolean(opts.all) }, projectRoot);
       console.log(JSON.stringify(report, null, 2));
       if (report.notFound.length > 0) exit(1);
     } catch (err: any) {
@@ -390,13 +404,15 @@ program
   .command('impact')
   .description('Show documentation affected by changed files')
   .argument('<paths...>', 'Changed file paths')
-  .option('--format <format>', 'Output format: json or markdown', 'json')
+  .option('--format <format>', 'Output format: json, markdown, or ci', 'json')
   .action(async (paths: string[], opts) => {
     try {
       await ensureContext();
       const impact = docrelayImpact(db, paths, projectRoot);
       if (opts.format === 'markdown') {
         console.log(formatImpactMarkdown(impact));
+      } else if (opts.format === 'ci') {
+        process.stdout.write(formatImpactCI(impact));
       } else {
         console.log(JSON.stringify(impact, null, 2));
       }
@@ -455,7 +471,7 @@ program
         symbol_id: opts.symbol,
         doc_id: opts.doc,
         rel_type: opts.type,
-      });
+      }, projectRoot);
       console.log(JSON.stringify(result, null, 2));
       if (result.action !== 'error') refreshMappingsExportIfPresent(db, projectRoot);
       if (result.action === 'error') exit(1);
@@ -491,19 +507,17 @@ program
         }
 
         let confirmed = 0;
-        db.transaction(() => {
-          for (const m of unreviewed) {
-            const result = docrelayConfirm(db, m.symbol_id, m.doc_id, m.rel_type);
-            if (result.action === 'updated') confirmed++;
-          }
-        })();
+        for (const m of unreviewed) {
+          const result = docrelayConfirm(db, m.symbol_id, m.doc_id, m.rel_type, 'cli', projectRoot);
+          if (result.action === 'updated') confirmed++;
+        }
         if (confirmed > 0) refreshMappingsExportIfPresent(db, projectRoot);
         console.log(JSON.stringify({ confirmed, total: unreviewed.length }, null, 2));
         return;
       }
       if (!opts.symbol) { console.error('Error: --symbol <id> is required (or use --all)'); exit(1); }
       if (!opts.doc) { console.error('Error: --doc <id> is required (or use --all)'); exit(1); }
-      const result = docrelayConfirm(db, opts.symbol, opts.doc, opts.type);
+      const result = docrelayConfirm(db, opts.symbol, opts.doc, opts.type, 'cli', projectRoot);
       console.log(JSON.stringify(result, null, 2));
       if (result.action !== 'error') refreshMappingsExportIfPresent(db, projectRoot);
       if (result.action === 'error') exit(1);
@@ -539,12 +553,10 @@ program
         }
 
         let rejected = 0;
-        db.transaction(() => {
-          for (const m of unreviewed) {
-            const result = docrelayReject(db, m.symbol_id, m.doc_id, m.rel_type);
-            if (result.action === 'updated') rejected++;
-          }
-        })();
+        for (const m of unreviewed) {
+          const result = docrelayReject(db, m.symbol_id, m.doc_id, m.rel_type, 'cli', projectRoot);
+          if (result.action === 'updated') rejected++;
+        }
         if (rejected > 0) refreshMappingsExportIfPresent(db, projectRoot);
         console.log(JSON.stringify({ rejected, total: unreviewed.length }, null, 2));
         return;
@@ -566,12 +578,10 @@ program
         }
 
         let rejected = 0;
-        db.transaction(() => {
-          for (const m of matched) {
-            const result = docrelayReject(db, m.symbol_id, m.doc_id, m.rel_type);
-            if (result.action === 'updated') rejected++;
-          }
-        })();
+        for (const m of matched) {
+          const result = docrelayReject(db, m.symbol_id, m.doc_id, m.rel_type, 'cli', projectRoot);
+          if (result.action === 'updated') rejected++;
+        }
         if (rejected > 0) refreshMappingsExportIfPresent(db, projectRoot);
         console.log(JSON.stringify({ rejected, total: matched.length, pattern: opts.pattern,
           names: matched.map(m => m.name) }, null, 2));
@@ -580,7 +590,7 @@ program
 
       if (!opts.symbol) { console.error('Error: --symbol <id> is required (or use --all/--pattern)'); exit(1); }
       if (!opts.doc) { console.error('Error: --doc <id> is required (or use --all/--pattern)'); exit(1); }
-      const result = docrelayReject(db, opts.symbol, opts.doc, opts.type);
+      const result = docrelayReject(db, opts.symbol, opts.doc, opts.type, 'cli', projectRoot);
       console.log(JSON.stringify(result, null, 2));
       if (result.action !== 'error') refreshMappingsExportIfPresent(db, projectRoot);
       if (result.action === 'error') exit(1);
@@ -776,13 +786,35 @@ program
       }
 
       if (opts.dryRun) {
-        console.error('[dry-run] Would scan code directories:', config.code_dirs.join(', '));
-        console.error('[dry-run] Would scan doc directories:', config.doc_dirs.join(', '));
-        console.error('[dry-run] Database writes are skipped.');
+        const scanExtractor = extractor;
+        const since = opts.incremental ? readLastScanAt(db) : undefined;
+        const failedDirs: string[] = [];
+        let totalSymbols = 0;
+        for (const dir of config.code_dirs) {
+          try {
+            totalSymbols += (await scanExtractor.extract(dir, projectRoot, since)).length;
+            if (scanExtractor.lastExtractionComplete === false) failedDirs.push(dir);
+          } catch {
+            failedDirs.push(dir);
+          }
+        }
+        let docs: Awaited<ReturnType<typeof import('./discovery/doc-scanner.js').scanDocs>> | null = null;
+        if (opts.docs !== false) {
+          const { scanDocs } = await import('./discovery/doc-scanner.js');
+          docs = await scanDocs(config.doc_dirs, projectRoot);
+        }
+        console.log(JSON.stringify({
+          dryRun: true,
+          symbols: { totalSymbols, failedDirs },
+          docs: docs ? { totalFiles: docs.report.totalFiles, totalSections: docs.report.totalSections, failedFiles: docs.report.failedFiles, skippedMissing: docs.report.skippedMissing } : null,
+          autoLink: null,
+        }, null, 2));
+        if (failedDirs.length > 0 || (docs?.report.failedFiles.length ?? 0) > 0 || docs?.report.complete === false) exit(1);
+        return;
       }
 
       // Pick extractor (shared factory with ensureContext and gc)
-      const scanExtractor = await createExtractor(codegraph, config, projectRoot);
+      const scanExtractor = extractor;
 
       // Scan symbols via extractor
       console.error('Scanning codebase...');
@@ -791,9 +823,7 @@ program
       // below. Undefined means "treat everything as changed" (first scan,
       // unparsable legacy value, or a non-incremental full scan).
       const prevScanAt = opts.incremental ? readLastScanAt(db) : undefined;
-      const symbolReport = opts.dryRun
-        ? { totalSymbols: 0, newSymbols: 0, updatedSymbols: 0, failedDirs: [], scannedIds: [] }
-        : await scanWithFallback(scanExtractor, db, config, projectRoot, !opts.incremental);
+      const symbolReport = await scanWithFallback(scanExtractor, db, config, projectRoot, !opts.incremental);
 
       let docSectionReport: {
         totalFiles: number;
@@ -802,6 +832,7 @@ program
         newMappings: number;
         failedFiles: string[];
         skippedMissing: string[];
+        complete: boolean;
       } | null = null;
       let autoLinkReport: {
         totalMatched: number;
@@ -817,19 +848,33 @@ program
         // changed-symbols×all-sections plus all-symbols×changed-sections —
         // a no-change incremental scan does zero O(N×M) matching work.
         const pipeline = await runDocsPipeline(db, config, projectRoot, prevScanAt, symbolReport.scannedIds);
-        docSectionReport = pipeline.docs;
+        docSectionReport = (({ observedIds: _observedIds, ...publicDocs }) => publicDocs)(pipeline.docs);
         autoLinkReport = pipeline.autoLink;
+      }
+      if (!opts.incremental) {
+        restoreBaselineDecisions(db, projectRoot);
+        const { compareWithBaseline, readCompleteObservation } = await import('./sync/baseline.js');
+        const observation = readCompleteObservation(db);
+        const comparison = compareWithBaseline(db, projectRoot, new Set(), observation.symbolIds, observation.docIds);
+        if (comparison.status === 'clean' && observation.docIds) {
+          const ids = [...observation.docIds];
+          for (let i = 0; i < ids.length; i += 500) {
+            const batch = ids.slice(i, i + 500);
+            db.prepare(`UPDATE doc_sections SET status = 'in_sync' WHERE status = 'stale' AND id IN (${batch.map(() => '?').join(',')})`).run(...batch);
+          }
+        }
       }
 
       // Report full results as a single JSON object.
       // scannedIds is an internal working set (consumed by gc) — it must not
       // leak into user-facing output as a huge hash array.
-      const { scannedIds: _scannedIds, ...publicSymbolReport } = symbolReport;
+      const { scannedIds: _scannedIds, observedIds: _observedIds, observedInlineDocIds: _observedInlineDocIds, ...publicSymbolReport } = symbolReport;
       console.log(JSON.stringify({
         symbols: publicSymbolReport,
         docs: docSectionReport,
         autoLink: autoLinkReport,
       }, null, 2));
+      if (symbolReport.failedDirs.length > 0 || docSectionReport?.complete === false) exit(1);
     } catch (err: any) {
       console.error('Scan failed:', errMsg(err));
       exit(1);
@@ -1175,7 +1220,7 @@ program
     // available; re-create and re-check here for the gc action.
     try {
       await ensureContext();
-      const gcExtractor = await createExtractor(codegraph, config, projectRoot);
+      const gcExtractor = extractor;
 
       console.error('Scanning codebase for GC...');
       // scanWithFallback (not raw scanProject): when the codegraph binary

@@ -12,6 +12,9 @@ export interface DocRelayConfig {
   version: number;
   project: string;
   doc_dirs: string[];
+  /** Explicit file/directory prefixes for generator-backed and ADR docs. */
+  generated_docs?: string[];
+  architecture_docs?: string[];
   code_dirs: string[];
   strategies: {
     inline: 'auto_update' | 'mark_stale' | 'ignore';
@@ -32,6 +35,8 @@ const userConfigSchema = z.object({
   version: z.number().int().min(1).optional(),
   project: z.string().optional(),
   doc_dirs: z.array(z.string()).optional(),
+  generated_docs: z.array(z.string()).optional(),
+  architecture_docs: z.array(z.string()).optional(),
   code_dirs: z.array(z.string()).optional(),
   strategies: z.object({
     inline: z.enum(['auto_update', 'mark_stale', 'ignore']).optional(),
@@ -51,6 +56,8 @@ const userConfigSchema = z.object({
 // captured at module import time.
 const DEFAULT_CONFIG: Omit<DocRelayConfig, 'project' | 'version'> = {
   doc_dirs: ['docs', 'README.md'],
+  generated_docs: [],
+  architecture_docs: [],
   code_dirs: ['src'],
   strategies: {
     inline: 'auto_update',

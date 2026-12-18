@@ -52,7 +52,14 @@ export function docrelayGc(
 ): GcReport {
   assertDbOpen(db);
 
-  const scannedSet = new Set(scanReport.scannedIds);
+  if (!scanReport.complete || scanReport.failedDirs.length > 0 || !scanReport.observedIds) {
+    return {
+      symbolsRemoved: 0, symbolsMarkedStale: 0, dryRun,
+      refused: 'GC requires a complete, successful full scan. Re-run `doc-relay scan` and fix all extractor failures first.',
+    };
+  }
+
+  const scannedSet = new Set(scanReport.observedIds);
 
   // Get all symbol IDs currently in the database
   const allSymbolIds = db.prepare('SELECT id FROM symbols').all() as Array<{ id: string }>;
@@ -102,7 +109,7 @@ export function docrelayGc(
     // Wrap mutations in a transaction for atomicity.
     const deleteStmt = db.prepare('DELETE FROM symbols WHERE id = ?');
     const insertChangelogStmt = db.prepare(
-      "INSERT INTO changelog (symbol_id, change_type, old_sig, new_sig, affected_docs, sync_status) VALUES (?, 'deleted', ?, ?, ?, 'pending')"
+      "INSERT INTO changelog (symbol_id, change_type, old_sig, new_sig, affected_docs, sync_status) VALUES (?, 'deleted', ?, ?, ?, ?)"
     );
     const staleCheckStmt = db.prepare(
       "SELECT id FROM changelog WHERE symbol_id = ? AND change_type = 'deleted' AND old_sig = ?"
@@ -126,7 +133,7 @@ export function docrelayGc(
             // don't remain in_sync. The affected doc ids are recorded in the
             // changelog entry's affected_docs.
             const affected = markDocsStaleForSymbol(db, id);
-            insertChangelogStmt.run(id, STALE_MARKER, STALE_MARKER, safeStringify(affected));
+            insertChangelogStmt.run(id, STALE_MARKER, STALE_MARKER, safeStringify(affected), affected.length > 0 ? 'pending' : 'applied');
             symbolsMarkedStale++;
           }
         }

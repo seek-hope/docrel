@@ -4,10 +4,10 @@
 > (`docsync`). The project has since been renamed to **DocRelay**
 > (`doc-relay` / `docrelay`); early milestone entries keep the old name.
 
-## Current State (v0.3.1, 2026-09)
+## Current State (v0.3.1 + unreleased changes, 2026-12)
 
-- 50 TypeScript source files, ~15,250 lines (ES2023, NodeNext, pure ESM)
-- 67 test files, **1197 tests**, coverage 95.6/88.6/95.6/96.7
+- 54 TypeScript source files, ~16,650 lines (ES2023, NodeNext, pure ESM)
+- 72 test files, **1405 tests**, coverage 95.10/88.48/96.35/96.76
   (stmts/branch/funcs/lines, ratcheting CI gate)
 - MCP server (18 tools, in-process testable via `createDocrelayServer`)
   + CLI (26 commands, thin shim → `cli-main`)
@@ -17,11 +17,13 @@
 - Agent auto-detection & integration (Claude Code, Codex, OpenCode,
   Oh My Pi, Hermes, Cursor, Gemini, Kiro, Antigravity)
 - 4 doc types (inline, standalone, generated, architecture)
-- SQLite schema v6 (WAL, foreign keys, atomic UPSERT, review_history,
-  mapping evidence confidence)
-- 44 structured error codes, 13-point health check, incremental scanning
+- SQLite schema v8 (WAL, foreign keys, atomic UPSERT, review_history,
+  mapping evidence confidence, implementation fingerprints, symbol/doc aliases)
+- Committed accepted baseline with full-worktree verification, conservative
+  rename/move migration, explicit mapping/removal review, and dry-run isolation
+- 44 structured error codes, 14-point health check, incremental scanning
 - Watch daemon mode with PID file and directory-level debounce
-- npm package: 255.6 kB / 200 files, docs included, npm >= 12 ready
+- npm package: ~373 kB / 228 files, docs included, npm >= 12 ready
   (N-API prebuilds via better-sqlite3 v13 + startup binding shim)
 - Release automation: tag push → gates → npm publish (provenance)
   → GitHub Release (blocked only on the NPM_TOKEN secret)
@@ -147,7 +149,7 @@
 v0.3.1 (current)          v0.4.0 (intelligence)     v1.0.0 (platform)
 ┌─────────────────┐       ┌─────────────────┐       ┌─────────────────┐
 │  MCP Server     │       │  MCP + LLM      │       │  Web Dashboard  │
-│  CLI (27 cmds)  │       │  CLI + CI/CD    │       │  REST API       │
+│  CLI (26 cmds)  │       │  CLI + CI/CD    │       │  REST API       │
 │  SQLite (local) │       │  SQLite/LibSQL  │       │  PostgreSQL     │
 │  4 parsers      │       │  Semantic layer │       │  Plugin system  │
 │  2 extractors   │       │  Review queue   │       │  Team features  │

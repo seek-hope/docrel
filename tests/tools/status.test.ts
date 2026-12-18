@@ -6,6 +6,7 @@ import { upsertSymbol } from '../../src/db/symbols.js';
 import { upsertDocSection } from '../../src/db/docs.js';
 import { createMapping } from '../../src/db/mappings.js';
 import { docrelayStatus } from '../../src/tools/status.js';
+import { writeBaseline } from '../../src/sync/baseline.js';
 import { symbolId, docSectionId } from '../../src/utils/hash.js';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -73,6 +74,28 @@ describe('docrelayStatus', () => {
     expect(status.totalSymbols).toBe(1);
     expect(status.linkedSymbols).toBe(1);
     expect(status.linkedPercentage).toBe(100);
+    expect(status.stronglyLinkedPercentage).toBe(100);
+    expect(status.monitoredDocPercentage).toBe(100);
+    expect(status.docCoverage.standalone).toEqual({ total: 1, monitored: 1, monitoredPercentage: 100 });
+    expect(status.docCoverage.inline.total).toBe(0);
+    expect(docrelayStatus(db, tmpDir).verification).toBe('baseline_missing');
+    writeBaseline(db, tmpDir);
+    expect(docrelayStatus(db, tmpDir).verification).toBe('verified');
+    db.prepare('UPDATE symbols SET signature = ? WHERE id = ?').run('changed', symId);
+    const drift = docrelayStatus(db, tmpDir);
+    expect(drift.verification).toBe('drift');
+    expect(drift.baselineDrift).toBeGreaterThan(0);
+  });
+
+  it('omits ignored document types from coverage and stale counts', () => {
+    const symId = symbolId('ts', 'login', 'function');
+    const docId = docSectionId('docs/adr/001.md', 'auth');
+    upsertSymbol(db, { id: symId, name: 'login', kind: 'function' });
+    upsertDocSection(db, { id: docId, file: 'docs/adr/001.md', anchor: 'auth', doc_type: 'architecture', status: 'stale' });
+    createMapping(db, { symbol_id: symId, doc_id: docId, rel_type: 'describes' });
+    db.prepare("INSERT INTO metadata (key, value) VALUES ('ignored_doc_types', 'architecture')").run();
+    expect(docrelayStatus(db)).toMatchObject({ totalDocs: 0, staleDocs: 0, linkedSymbols: 0, stronglyLinkedSymbols: 0 });
+    expect(docrelayStatus(db).docCoverage.architecture.total).toBe(0);
   });
 
   it('returns a sanitized zeroed report when the database query fails', () => {

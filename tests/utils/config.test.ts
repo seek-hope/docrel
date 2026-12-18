@@ -25,6 +25,8 @@ describe('loadConfig', () => {
     expect(config.version).toBe(CONFIG_SCHEMA_VERSION);
     expect(config.project).toBe(path.basename(tmpDir));
     expect(config.doc_dirs).toEqual(['docs', 'README.md']);
+    expect(config.generated_docs).toEqual([]);
+    expect(config.architecture_docs).toEqual([]);
     expect(config.code_dirs).toEqual(['src']);
     expect(config.strategies.architecture).toBe('mark_stale');
   });
@@ -44,6 +46,13 @@ describe('loadConfig', () => {
     expect(config.strategies.standalone).toBe('prompt');
     expect(config.strategies.inline).toBe('auto_update');
     expect(config.strategies.architecture).toBe('mark_stale');
+  });
+
+  it('loads explicit generated and architecture path classifications', () => {
+    writeConfig('generated_docs: [docs/api, docs/reference.md]\narchitecture_docs: [docs/adr]\n');
+    const config = loadConfig(tmpDir);
+    expect(config.generated_docs).toEqual(['docs/api', 'docs/reference.md']);
+    expect(config.architecture_docs).toEqual(['docs/adr']);
   });
 
   it('throws for a missing or empty projectRoot', () => {

@@ -5,6 +5,8 @@ dist/
 *.db-journal
 *.tgz
 .codegraph/
-.docrelay/
+.docrelay/*
+!.docrelay/config.yaml
+!.docrelay/baseline.json
 .pi/
 coverage/

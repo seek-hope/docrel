@@ -6,6 +6,7 @@ import { resolveDocSectionId } from '../db/docs.js';
 import { recordReviewAction } from '../db/review-history.js';
 import type { ReviewAction } from '../db/review-history.js';
 import type { MappingRow, ReviewStatus } from '../db/mappings.js';
+import { publishMappingDecision } from '../sync/baseline.js';
 
 const VALID_REL_TYPES = new Set(['describes', 'references', 'generates', 'contracts']);
 
@@ -33,6 +34,7 @@ export interface LinkResult {
 export function docrelayLink(
   db: Database.Database,
   p: { action: 'create' | 'delete'; symbol_id: string; doc_id: string; rel_type: string; review_status?: ReviewStatus },
+  projectRoot?: string,
 ): LinkResult {
   if (!p.symbol_id || !p.doc_id)
     return { action:'error', symbol_id:p.symbol_id || '', doc_id:p.doc_id || '', rel_type:p.rel_type, message:'symbol_id and doc_id must not be empty' };
@@ -49,11 +51,21 @@ export function docrelayLink(
       // Manual links are user-asserted evidence: record them 'confirmed' so
       // the auto-linker's prune pass (which only touches 'auto' rows) and
       // the staleness cascade gate both treat them as deliberate.
-      const row = createMapping(db, {symbol_id:p.symbol_id, doc_id:p.doc_id, rel_type:p.rel_type as MappingRow['rel_type'], review_status:p.review_status ?? 'confirmed'});
+      const row = db.transaction(() => {
+        const created = createMapping(db, {symbol_id:p.symbol_id, doc_id:p.doc_id, rel_type:p.rel_type as MappingRow['rel_type'], review_status:p.review_status ?? 'confirmed'});
+        if (projectRoot && created.review_status === 'confirmed') {
+          publishMappingDecision(db, projectRoot, { symbolId: p.symbol_id, docId: p.doc_id, relType: p.rel_type, status: 'confirmed' });
+        }
+        return created;
+      }).immediate();
       return { action:'created', symbol_id:p.symbol_id, doc_id:p.doc_id, rel_type:p.rel_type, review_status:row.review_status, message:"Mapping created (status: "+row.review_status+")." };
     }
-    const ok = deleteMapping(db, p.symbol_id, p.doc_id, p.rel_type);
-    if (!ok) return { action:'error', symbol_id:p.symbol_id, doc_id:p.doc_id, rel_type:p.rel_type, message:'Mapping not found.' };
+    const deleted = db.transaction(() => {
+      const removed = deleteMapping(db, p.symbol_id, p.doc_id, p.rel_type);
+      if (removed && projectRoot) publishMappingDecision(db, projectRoot, { symbolId: p.symbol_id, docId: p.doc_id, relType: p.rel_type, status: 'rejected' });
+      return removed;
+    }).immediate();
+    if (!deleted) return { action:'error', symbol_id:p.symbol_id, doc_id:p.doc_id, rel_type:p.rel_type, message:'Mapping not found.' };
     return { action:'deleted', symbol_id:p.symbol_id, doc_id:p.doc_id, rel_type:p.rel_type, message:'Mapping deleted.' };
   } catch (err: any) {
     if (err.code?.startsWith('SQLITE_CONSTRAINT') || err?.errno === 19) {
@@ -91,24 +103,34 @@ function recordReviewActionSafe(
   }
 }
 
-export function docrelayConfirm(db: Database.Database, sid: string, did: string, rt = 'describes', actor = 'cli'): LinkResult {
+export function docrelayConfirm(db: Database.Database, sid: string, did: string, rt = 'describes', actor = 'cli', projectRoot?: string): LinkResult {
   if (!sid || !did) return { action:'error', symbol_id:sid || '', doc_id:did || '', rel_type:rt, message:'symbol_id and doc_id must not be empty' };
   const ids = resolveIds(db, sid, did);
   if ('error' in ids) return { action:'error', symbol_id:sid, doc_id:did, rel_type:rt, message:ids.error };
   sid = ids.symbolId; did = ids.docId;
-  const row = setReviewStatus(db, sid, did, rt, 'confirmed');
+  let row: MappingRow | null = null;
+  db.transaction(() => {
+    row = setReviewStatus(db, sid, did, rt, 'confirmed');
+    if (!row) return;
+    recordReviewActionSafe(db, { symbol_id: sid, doc_id: did, rel_type: rt, action: 'confirmed', actor });
+    if (projectRoot) publishMappingDecision(db, projectRoot, { symbolId: sid, docId: did, relType: rt, status: 'confirmed' });
+  }).immediate();
   if (!row) return { action:'error', symbol_id:sid, doc_id:did, rel_type:rt, message:'Mapping not found.' };
-  recordReviewActionSafe(db, { symbol_id: sid, doc_id: did, rel_type: rt, action: 'confirmed', actor });
   return { action:'updated', symbol_id:sid, doc_id:did, rel_type:rt, review_status:'confirmed', message:'Mapping confirmed.' };
 }
 
-export function docrelayReject(db: Database.Database, sid: string, did: string, rt = 'describes', actor = 'cli'): LinkResult {
+export function docrelayReject(db: Database.Database, sid: string, did: string, rt = 'describes', actor = 'cli', projectRoot?: string): LinkResult {
   if (!sid || !did) return { action:'error', symbol_id:sid || '', doc_id:did || '', rel_type:rt, message:'symbol_id and doc_id must not be empty' };
   const ids = resolveIds(db, sid, did);
   if ('error' in ids) return { action:'error', symbol_id:sid, doc_id:did, rel_type:rt, message:ids.error };
   sid = ids.symbolId; did = ids.docId;
-  const row = setReviewStatus(db, sid, did, rt, 'rejected');
+  let row: MappingRow | null = null;
+  db.transaction(() => {
+    row = setReviewStatus(db, sid, did, rt, 'rejected');
+    if (!row) return;
+    recordReviewActionSafe(db, { symbol_id: sid, doc_id: did, rel_type: rt, action: 'rejected', actor });
+    if (projectRoot) publishMappingDecision(db, projectRoot, { symbolId: sid, docId: did, relType: rt, status: 'rejected' });
+  }).immediate();
   if (!row) return { action:'error', symbol_id:sid, doc_id:did, rel_type:rt, message:'Mapping not found.' };
-  recordReviewActionSafe(db, { symbol_id: sid, doc_id: did, rel_type: rt, action: 'rejected', actor });
   return { action:'updated', symbol_id:sid, doc_id:did, rel_type:rt, review_status:'rejected', message:'Mapping rejected.' };
 }

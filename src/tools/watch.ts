@@ -201,7 +201,9 @@ export async function startWatch(
             // otherwise yield 0 symbols and the watcher would silently never
             // update symbols (same fallback semantics as the CLI scan).
             const report = await scanWithFallback(extractor, db, config, projectRoot, false /* incremental */);
+            if (report.failedDirs.length > 0) throw new Error(`Incomplete code scan: ${report.failedDirs.join(', ')}`);
             const pipeline = await runDocsPipeline(db, config, projectRoot, prevScanAt, report.scannedIds);
+            if (!pipeline.docs.complete) throw new Error('Incomplete documentation scan');
             console.log(`[${now}] Done: ${pipeline.autoLink.totalMatched} new mappings`);
             // A successful scan clears the last-failure marker so `status`
             // stops reporting a failure the watcher already recovered from.
@@ -264,10 +266,8 @@ export async function startWatch(
           `SELECT id FROM symbols WHERE location LIKE ? || ':%' ESCAPE '\\' LIMIT 1000`
         ).all(escapeLike(rel)) as Array<{ id: string }>;
         if (affectedSymbols.length > 0) {
-          // Mark mappings for affected symbols as stale
-          const markMappingStale = db.prepare(
-            "UPDATE mappings SET review_status = 'auto' WHERE symbol_id = ? AND review_status = 'confirmed'"
-          );
+          // Preserve human review decisions. A delete+add pair may be a rename;
+          // downgrading confirmed mappings would discard the strongest evidence.
           // Same evidence gate as markDocsStaleForSymbol (confirmed or
           // confidence >= 0.7, never rejected) — previously this also staled
           // docs through REJECTED and weak auto mappings.
@@ -281,7 +281,6 @@ export async function startWatch(
           );
           const txn = db.transaction(() => {
             for (const sym of affectedSymbols) {
-              markMappingStale.run(sym.id);
               markDocStale.run(sym.id);
             }
           });

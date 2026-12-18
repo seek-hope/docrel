@@ -4,9 +4,12 @@ DocRelay is designed to gate documentation drift in CI: scan, then fail the
 pipeline when docs go stale. This page covers GitHub Actions, GitLab CI, and
 status badges.
 
-**Prerequisite for all setups:** commit `.docrelay/config.yaml` (created by
-`doc-relay init`). The database itself lives in `.git/docrelay.db`, which CI
-always clones fresh, so every job starts with a clean scan.
+**Prerequisite for all setups:** commit `.docrelay/config.yaml` and the accepted
+`.docrelay/baseline.json` (created by `doc-relay scan`, mapping review, then
+`doc-relay check --accept`). The database itself lives in `.git/docrelay.db`,
+which CI always clones fresh. The baseline makes the check reproducible: CI
+rebuilds observations from source and compares them with the accepted state.
+Without a baseline, strict verification fails closed with setup guidance.
 
 ## GitHub Actions
 
@@ -27,13 +30,12 @@ jobs:
       # sqlite native binding is missing instead of erroring mid-pipeline.
       - run: node -e "require('better-sqlite3')(':memory:').close()" || \
              npm install --global doc-relay --allow-scripts=better-sqlite3
-      - run: doc-relay scan
-      - run: doc-relay check --strict
+      - run: doc-relay check --strict --fresh
 ```
 
 Useful extras:
 
-- `doc-relay check --strict --format ci` emits `::warning`/`::error`
+- `doc-relay check --strict --fresh --format ci` emits `::warning`/`::error`
   annotations that GitHub renders inline on the PR files view.
 - `doc-relay impact --format ci $(git diff --name-only origin/main...HEAD)`
   scopes the report to docs affected by the PR's changed files.
@@ -51,8 +53,7 @@ docrelay:check:
   image: node:22
   script:
     - npm install --global doc-relay
-    - doc-relay scan
-    - doc-relay check --strict
+    - doc-relay check --strict --fresh
 ```
 
 ## Status badges

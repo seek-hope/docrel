@@ -46,11 +46,13 @@ Node 22 and 24.
 
 ## Dogfooding
 
-This repository uses DocRelay on itself: a pre-commit hook runs
-`doc-relay check --strict` and a post-commit hook re-scans. If your change
-touches `docs/` or README files, keep them consistent or the hook will fail
-the commit — that is intentional. Scan yourself with
-`node dist/cli.js scan` after doc edits.
+This repository uses DocRelay on itself: pre-commit and pre-push hooks run
+`doc-relay check --strict --fresh`; a post-commit hook refreshes observations.
+Commit `.docrelay/config.yaml` and `.docrelay/baseline.json`, but keep the
+SQLite database and generated local files out of version control. After code
+changes, run `sync`, review prose, and use `ack` only for sections you have
+actually reviewed. If your change touches `docs/` or README files, keep them
+consistent or the hook will fail the commit — that is intentional.
 
 ## Commit style
 

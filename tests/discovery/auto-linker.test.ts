@@ -63,6 +63,45 @@ describe('autoLink', () => {
     expect(mappings[0].review_status).toBe('auto');
   });
 
+  it('creates durable review decisions directly and protects them from pruning', () => {
+    const confirmed = makeSymbol('confirmed');
+    const rejected = makeSymbol('rejected');
+    const confirmedDoc = makeDocSection('docs/confirmed.md', 'confirmed', 'Confirmed docs.');
+    const rejectedDoc = makeDocSection('docs/rejected.md', 'rejected', 'Rejected docs.');
+    const keys = new Set([confirmed, rejected].map((symbol, index) => `${symbol.id}\0${docSectionId(index === 0 ? 'docs/confirmed.md' : 'docs/rejected.md', index === 0 ? 'confirmed' : 'rejected')}\0describes`));
+    const decisions = new Map([
+      [`${confirmed.id}\0${docSectionId('docs/confirmed.md', 'confirmed')}\0describes`, 'confirmed' as const],
+      [`${rejected.id}\0${docSectionId('docs/rejected.md', 'rejected')}\0describes`, 'rejected' as const],
+    ]);
+    autoLink(db, [confirmed, rejected], [confirmedDoc, rejectedDoc], 0.5, keys, decisions);
+    expect(listAllMappings(db).map((row) => row.review_status).sort()).toEqual(['confirmed', 'rejected']);
+    autoLink(db, [confirmed, rejected], [{ ...confirmedDoc, content: 'No match.' }, { ...rejectedDoc, content: 'No match.' }], 0.5, keys, decisions);
+    expect(listAllMappings(db)).toHaveLength(2);
+    const historical = new Map([['missing-symbol\0missing-doc\0describes', 'confirmed' as const]]);
+    expect(() => autoLink(db, [], [], 0.5, new Set(), historical)).not.toThrow();
+    expect(listAllMappings(db)).toHaveLength(2);
+  });
+
+  it('restores weak decisions before pass 1 and keeps rejections out of match counts', () => {
+    const sym = makeSymbol('login');
+    const strong = makeDocSection('docs/strong.md', 'login', 'Strong evidence.');
+    const weak = makeDocSection('docs/weak.md', 'Overview', 'Unrelated evidence.');
+    const strongId = docSectionId('docs/strong.md', 'login');
+    const weakId = docSectionId('docs/weak.md', 'Overview');
+    const decisions = new Map([
+      [`${sym.id}\0${weakId}\0describes`, 'confirmed' as const],
+      [`${sym.id}\0${strongId}\0describes`, 'rejected' as const],
+    ]);
+    const protectedMappings = new Set([...decisions].map(([key]) => key));
+    const result = autoLink(db, [sym], [strong, weak], 0.5, protectedMappings, decisions);
+    expect(listAllMappings(db).map((row) => ({ doc_id: row.doc_id, status: row.review_status })).sort((a, b) => a.doc_id.localeCompare(b.doc_id))).toEqual([
+      { doc_id: strongId, status: 'rejected' },
+      { doc_id: weakId, status: 'confirmed' },
+    ]);
+    expect(result.totalMatched).toBe(0);
+    expect(result.highConfidence).toBe(0);
+  });
+
   // ── Confidence persistence (schema v6) ────────────────────────────────────
 
   it('stores the computed evidence score on created mappings', () => {
@@ -628,6 +667,25 @@ describe('autoLink edge paths', () => {
 
     expect(result.totalMatched).toBe(0);
     expect(warnSpy).not.toHaveBeenCalled();
+  });
+
+  it('isolates a mapping write failure and continues linking other sections', () => {
+    const first = makeSymbol('firstLogin');
+    const second = makeSymbol('secondLogin');
+    const firstDoc = makeDocSection('docs/first.md', 'firstLogin', 'First.');
+    const secondDoc = makeDocSection('docs/second.md', 'secondLogin', 'Second.');
+    const original = db.prepare.bind(db);
+    const proxy = {
+      prepare(sql: string) {
+        if (sql.includes('INSERT INTO mappings')) {
+          return { get: () => { throw new Error('disk full'); }, run: () => { throw new Error('disk full'); } };
+        }
+        return original(sql);
+      },
+      transaction: (fn: () => void) => db.transaction(fn),
+    } as unknown as Database.Database;
+    expect(() => autoLink(proxy, [first, second], [firstDoc, secondDoc])).not.toThrow();
+    expect(listAllMappings(db)).toHaveLength(0);
   });
 
   it('warns when mapping creation fails with a non-constraint error', () => {

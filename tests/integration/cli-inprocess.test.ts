@@ -242,7 +242,7 @@ describe('CLI in-process: link / confirm / reject / history', () => {
   it('ack requires --doc or --all and fails on unknown ids', async () => {
     seedProject();
     expect(await runCli(['ack'])).toBe(1);
-    expect(errOut()).toContain('--doc <id> is required');
+    expect(errOut()).toContain('--doc <id>, --removed <id>, or --all is required');
 
     seedDb();
     expect(await runCli(['ack', '--doc', docSectionId('docs/ghost.md', 'Nope')])).toBe(1);
@@ -344,7 +344,8 @@ describe('CLI in-process: health / check / impact', () => {
     seedDb();
     expect(await runCli(['check'])).toBe(0);
     expect(out()).toContain('"passed"');
-    expect(await runCli(['check', '--strict'])).toBe(0);
+    expect(await runCli(['check', '--strict'])).toBe(1);
+    expect(out()).toContain('baseline_missing');
     expect(await runCli(['check', '--format', 'markdown'])).toBe(0);
     expect(await runCli(['check', '--format', 'ci'])).toBe(0);
     expect(await runCli(['check', '--format', 'shields'])).toBe(0);
@@ -354,7 +355,15 @@ describe('CLI in-process: health / check / impact', () => {
     seedProject();
     seedDb();
     expect(await runCli(['check', '--file', 'docs/api.md'])).toBe(0);
-    expect(out()).toContain('All documentation in sync.');
+    expect(out()).toContain('baseline_missing');
+  });
+
+  it('accepts a reviewed working tree and verifies a clean fresh check', async () => {
+    seedProject();
+    expect(await runCli(['check', '--accept'])).toBe(0);
+    expect(fs.existsSync(path.join(tmpDir, '.docrelay', 'baseline.json'))).toBe(true);
+    expect(await runCli(['check', '--strict', '--fresh'])).toBe(0);
+    expect(out()).toContain('"verification": "verified"');
   });
 
   it('reports impact for changed files', async () => {
@@ -419,10 +428,14 @@ describe('CLI in-process: scan / review / integrate', () => {
     expect(errOut()).toContain('Scanning codebase...');
   });
 
-  it('previews a scan with --dry-run', async () => {
+  it('previews a scan with --dry-run without mutating the database', async () => {
     seedProject();
     expect(await runCli(['scan', '--dry-run'])).toBe(0);
-    expect(errOut()).toContain('[dry-run]');
+    expect(out()).toContain('"dryRun": true');
+    const db = getDb(tmpDir);
+    expect(db.prepare('SELECT COUNT(*) AS c FROM symbols').get()).toEqual({ c: 0 });
+    expect(db.prepare('SELECT COUNT(*) AS c FROM doc_sections').get()).toEqual({ c: 0 });
+    expect(db.prepare('SELECT COUNT(*) AS c FROM mappings').get()).toEqual({ c: 0 });
   });
 
   it('scans code only with --no-docs', async () => {

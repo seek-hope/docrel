@@ -45,13 +45,27 @@ doc-relay init
 6. Runs the first scan of code symbols
 7. Runs the first scan of documentation and auto-links
 
+After `init`, review the first scan's mappings with `doc-relay review`, then
+accept the starting point:
+
+```bash
+doc-relay check --accept
+# Commit .docrelay/config.yaml and .docrelay/baseline.json.
+```
+
+The baseline makes verification independent of the local SQLite database.
+DocRelay detects signature changes, implementation-only edits, documentation
+edits, and strong-mapping additions. Mechanical rewrites run through `sync`;
+semantic prose still requires a human or agent review before `ack`.
+
 ## The daily loop
 
 ```bash
-doc-relay status    # health dashboard: symbols, docs, sync %
-doc-relay check     # list stale documentation (add --strict in CI)
-doc-relay sync --all-stale   # apply CASCADE updates to stale docs
-doc-relay review    # audit unlinked symbols and orphaned sections
+doc-relay status    # linked and strongly-linked coverage, docs, sync %
+doc-relay check --fresh --strict   # current worktree vs accepted baseline
+doc-relay sync --all-stale         # mechanical CASCADE updates
+doc-relay ack --doc docs/api.md#login  # reviewed prose needs no edit
+doc-relay review    # audit unlinked symbols and mapping evidence
 ```
 
 After you refactor code, ask what broke:
@@ -75,7 +89,7 @@ behalf. See [mcp-integration.md](mcp-integration.md).
 doc-relay gc --dry-run      # preview removal of symbols gone from the code
 doc-relay gc                # garbage-collect them (two-pass, safe)
 doc-relay backup            # snapshot the database (auto-rotates old backups)
-doc-relay health            # 13-point system check (config, DB, hooks, ...)
+doc-relay health            # 14-point system check (config, DB, hooks, ...)
 ```
 
 ## Next steps

@@ -17,6 +17,7 @@ import { getMappingsForSymbol } from '../src/db/mappings.js';
 import { docSectionId, contentHash } from '../src/utils/hash.js';
 import { scanProject } from '../src/discovery/scanner.js';
 import { BuiltinExtractor, extractLeadingDocstring } from '../src/extractors/builtin.js';
+import { markImplementationChanged } from '../src/db/symbols.js';
 import type { DocRelayConfig } from '../src/utils/config.js';
 import type { DocSectionRow } from '../src/db/docs.js';
 
@@ -265,5 +266,42 @@ describe('inline docstring collection', () => {
     const rewritten = db.prepare("SELECT value FROM metadata WHERE key = 'last_scan_at'").get() as { value: string } | undefined;
     expect(rewritten!.value).toMatch(/^\d{4}-\d{2}-\d{2}T/);
     expect(Number.isNaN(new Date(rewritten!.value).getTime())).toBe(false);
+  });
+
+  it('collects Go and Rust doc comments through the builtin extractor', async () => {
+    fs.writeFileSync(path.join(srcDir, 'mod.go'), '// Login authenticates a user.\nfunc Login(user string) bool {\n\treturn user != ""\n}\n');
+    fs.writeFileSync(path.join(srcDir, 'mod.rs'), '/// Authenticates a user.\npub fn login(user: &str) -> bool {\n    !user.is_empty()\n}\n');
+    const report = await scanProject(new BuiltinExtractor(), db, config, tmpDir, true);
+    expect(getDocSection(db, docSectionId('src/mod.go', 'inline:Login'))?.content_hash).toBe(contentHash('// Login authenticates a user.'));
+    expect(getDocSection(db, docSectionId('src/mod.rs', 'inline:login'))?.content_hash).toBe(contentHash('/// Authenticates a user.'));
+    expect(report.newSymbols).toBe(2);
+  });
+
+  it('rejects Go comments that do not begin with the documented symbol name', () => {
+    expect(extractLeadingDocstring(['// This helper authenticates.', 'func Login(user string) bool {', 'return true', '}'], 1, 'go')).toBeUndefined();
+    expect(extractLeadingDocstring(['// Login authenticates.', 'func Login() {}'], 1, 'go')).toBe('// Login authenticates.');
+    expect(extractLeadingDocstring(['/// Docs.', 'pub fn login() {}'], 1, 'rust')).toBe('/// Docs.');
+    expect(extractLeadingDocstring(['fn login() {}'], 0, 'rust')).toBeUndefined();
+  });
+
+  it('flags an implementation-only change for semantic review', async () => {
+    const file = path.join(srcDir, 'mod.ts');
+    fs.writeFileSync(file, '/** Checks a user. */\nexport function valid(user: string): boolean {\n  return user.length > 0;\n}\n');
+    await scanProject(new BuiltinExtractor(), db, config, tmpDir, true);
+    fs.writeFileSync(file, '/** Checks a user. */\nexport function valid(user: string): boolean {\n  return user.length > 3;\n}\n');
+    const report = await scanProject(new BuiltinExtractor(), db, config, tmpDir, true);
+    expect(report.updatedSymbols).toBe(1);
+    expect(db.prepare("SELECT change_type FROM changelog WHERE change_type = 'implementation_changed'").get()).toBeTruthy();
+    expect(getDocSection(db, docSectionId('src/mod.ts', 'inline:valid'))?.status).toBe('stale');
+  });
+
+  it('does not flag the first non-empty body fingerprint as a change', async () => {
+    const file = path.join(srcDir, 'mod.ts');
+    fs.writeFileSync(file, 'export function stable(): boolean {\n  return true;\n}\n');
+    await scanProject(new BuiltinExtractor(), db, config, tmpDir, true);
+    db.prepare("UPDATE symbols SET body_hash = ''").run();
+    await scanProject(new BuiltinExtractor(), db, config, tmpDir, true);
+    expect(db.prepare("SELECT COUNT(*) AS c FROM changelog WHERE change_type = 'implementation_changed'").get()).toEqual({ c: 0 });
+    expect(markImplementationChanged(db, db.prepare('SELECT id FROM symbols').pluck().get() as string)).toBe(false);
   });
 });

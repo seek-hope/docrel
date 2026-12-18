@@ -1,13 +1,21 @@
 // src/discovery/scanner.ts
 import type Database from 'better-sqlite3';
-import type { SymbolExtractor } from '../extractors/interface.js';
+import type { SymbolExtractor, ExtractedSymbol } from '../extractors/interface.js';
 import type { DocRelayConfig } from '../utils/config.js';
-import { upsertSymbol, markSignatureChanged, recordSignatureChange, recordSymbolCreated } from '../db/symbols.js';
+import { upsertSymbol, markSignatureChanged, markImplementationChanged, recordSignatureChange, recordSymbolCreated } from '../db/symbols.js';
 import { upsertDocSection, markInlineStaleForSymbol } from '../db/docs.js';
 import { ensureMapping } from '../db/mappings.js';
 import { symbolId, contentHash, docSectionId } from '../utils/hash.js';
 import { assertDbOpen } from '../db/connection.js';
 import { isIgnored } from '../utils/ignore.js';
+import { planSymbolIdentityMigrations, applySymbolIdentityMigration } from './identity.js';
+import { identifySymbols } from './identity-key.js';
+import { addBodyFingerprint } from '../extractors/body.js';
+
+function readSymbolBody(file: string, line: number, projectRoot: string): string | undefined {
+  return addBodyFingerprint({ file, line }, projectRoot).body;
+}
+
 
 /**
  * Parse a stored `last_scan_at` value into a UTC epoch (ms), or undefined when
@@ -63,10 +71,31 @@ export interface ScanReport {
   totalSymbols: number;
   newSymbols: number;
   updatedSymbols: number;
+  migratedSymbols?: number;
   failedDirs: string[];
+  /** Complete, successfully extracted symbol IDs for drift verification.
+   *  Undefined for incremental/partial scans; fresh checks require it. */
+  observedIds?: string[];
+  /** Inline doc-section IDs actually observed in a complete symbol scan. */
+  observedInlineDocIds?: string[];
+  /** True when every configured directory was read without failure/truncation. */
+  complete?: boolean;
   /** All symbol IDs that were found during this scan. Used by `doc-relay gc` to
    *  identify symbols that existed in the database but were not re-discovered. */
   scannedIds: string[];
+}
+
+async function extractWithCoverage(
+  extractor: SymbolExtractor,
+  dir: string,
+  projectRoot: string,
+  since?: number,
+): Promise<ExtractedSymbol[]> {
+  const symbols = await extractor.extract(dir, projectRoot, since);
+  if (extractor.lastExtractionComplete === false) {
+    throw new Error(`extractor '${extractor.name}' could not read the complete directory (file limit, unreadable source, or stale index)`);
+  }
+  return symbols;
 }
 
 export async function scanProject(
@@ -75,12 +104,13 @@ export async function scanProject(
   config: DocRelayConfig,
   projectRoot: string,
   fullScan = true,
+  allowIncrementalFallback = true,
 ): Promise<ScanReport> {
   assertDbOpen(db);
   const failedDirs: string[] = [];
   if (config.code_dirs.length === 0) {
     console.warn('Warning: No code directories configured. Set code_dirs in .docrelay/config.yaml');
-    return { totalSymbols: 0, newSymbols: 0, updatedSymbols: 0, failedDirs, scannedIds: [] };
+    return { totalSymbols: 0, newSymbols: 0, updatedSymbols: 0, migratedSymbols: 0, failedDirs, complete: false, scannedIds: [] };
   }
 
   // Read last scan timestamp for incremental scanning. When fullScan is false,
@@ -94,14 +124,26 @@ export async function scanProject(
 
   let newSymbols = 0;
   let updatedSymbols = 0;
+  let migratedSymbols = 0;
   const scannedIds = new Set<string>();
-
-  // Track duplicate occurrences of (file, name, kind) so that same-named
-  // symbols in the same file get deterministic disambiguating suffixes
-  // (::#2, ::#3, ...) instead of being keyed by their line number. This makes
-  // symbol IDs stable under line-number drift (e.g. a comment inserted above).
-  /** key `file\u0000kind` -> Map<`name\u0000kind`, count> */
-  const fileDupCounts = new Map<string, Map<string, number>>();
+  const observedInlineDocIds = new Set<string>();
+  const extractedForIdentity: ExtractedSymbol[] = [];
+  const identityMigrations: ReturnType<typeof planSymbolIdentityMigrations> = [];
+  const currentIds = new Map<ExtractedSymbol, string>();
+  const symbolsByDir = new Map<string, ExtractedSymbol[]>();
+  let extractionFailed = false;
+  let scanTruncated = false;
+  const extractionErrors = new Map<string, unknown>();
+  let observedIncompleteExtraction = false;
+  const extractObserved = async (dir: string, since?: number): Promise<ExtractedSymbol[]> => {
+    if (observedIncompleteExtraction) throw new Error('a previous code directory was not completely extracted');
+    const symbols = await extractor.extract(dir, projectRoot, since);
+    if (extractor.lastExtractionComplete === false) {
+      observedIncompleteExtraction = true;
+      throw new Error(`extractor '${extractor.name}' could not read the complete directory (file limit, unreadable source, or stale index)`);
+    }
+    return symbols;
+  };
 
   /** base symbolId -> set of signature hashes seen this scan. Overlapping
    *  extractor results (e.g. codegraph explore returning a dependency file's
@@ -110,10 +152,66 @@ export async function scanProject(
    *  suffixed, so they never multiply into ::#2/::#3 pseudo-duplicates. */
   const seenSignaturesById = new Map<string, Set<string>>();
 
+  const extractedByDir = new Map<string, ExtractedSymbol[]>();
+  const precheckFailures: string[] = [];
+  if (!fullScan && allowIncrementalFallback && since !== undefined) {
+    for (const codeDir of config.code_dirs) {
+      try {
+        extractedByDir.set(codeDir, await extractObserved(codeDir, since));
+      } catch {
+        precheckFailures.push(codeDir);
+      }
+    }
+    const names = new Set<string>();
+    const possibleIdentityChange = [...extractedByDir.values()].flat().some((symbol) => {
+      const key = `${symbol.file}\0${symbol.name}\0${symbol.kind}`;
+      const duplicate = names.has(key);
+      names.add(key);
+      const id = symbolId(symbol.language, `${escFqn(symbol.file)}::${escFqn(symbol.name)}`, symbol.kind);
+      return duplicate || !db.prepare('SELECT 1 FROM symbols WHERE id = ?').get(id);
+    });
+    if (possibleIdentityChange || precheckFailures.length > 0) return scanProject(extractor, db, config, projectRoot, true, false);
+  }
+
+  if (fullScan) {
+    for (const codeDir of config.code_dirs) {
+      try {
+        const extracted = await extractObserved(codeDir, since);
+        const symbols = extracted.map((symbol) => ({
+          ...symbol,
+          ...(symbol.body === undefined && symbol.file && symbol.language
+            ? { body: readSymbolBody(symbol.file, symbol.line, projectRoot) }
+            : {}),
+        }));
+        symbolsByDir.set(codeDir, symbols);
+        extractedForIdentity.push(...symbols);
+      } catch (err) {
+        extractionFailed = true;
+        extractionErrors.set(codeDir, err);
+      }
+    }
+    if (!extractionFailed) {
+      scanTruncated = [...symbolsByDir.values()].some((symbols) => symbols.length > 10_000);
+      for (const { symbol, id } of identifySymbols(extractedForIdentity)) currentIds.set(symbol, id);
+      const migrations = scanTruncated ? [] : planSymbolIdentityMigrations(db, extractedForIdentity);
+      for (const candidate of migrations) {
+        applySymbolIdentityMigration(db, candidate);
+        const project = [...config.code_dirs].sort((a, b) => b.length - a.length)
+          .find((dir) => candidate.symbol.file === dir || candidate.symbol.file.startsWith(dir.replace(/\/$/, '') + '/'));
+        if (project) db.prepare('UPDATE symbols SET project = ? WHERE id = ?').run(project, candidate.newId);
+      }
+      identityMigrations.push(...migrations);
+      migratedSymbols = migrations.length;
+    }
+  }
+
   for (const codeDir of config.code_dirs) {
     try {
-      // Use the pluggable extractor to discover all symbols in each code directory
-      const symbols = await extractor.extract(codeDir, projectRoot, since);
+      if (extractionErrors.has(codeDir)) throw extractionErrors.get(codeDir);
+      const extracted = symbolsByDir.get(codeDir) ?? extractedByDir.get(codeDir) ??
+        await extractWithCoverage(extractor, codeDir, projectRoot, since);
+      const symbols = extracted;
+      // Identity planning is complete before this write loop starts.
 
       const MAX_SYMBOLS_PER_DIR = 10000;
       let dirSymbolCount = 0;
@@ -139,25 +237,13 @@ export async function scanProject(
           if (isIgnored(sym.file, projectRoot)) continue;
           if (++dirSymbolCount > MAX_SYMBOLS_PER_DIR) {
             console.warn(`DocRelay: scan of '${codeDir}' exceeded ${MAX_SYMBOLS_PER_DIR} symbols — stopping to prevent memory pressure`);
+            scanTruncated = true;
             break;
           }
-          const lang = sym.language;
-          // Stable FQN: `${file}::${name}` (with :: suppressed via escFqn). Do NOT
-          // include the line number — line-based FQN made every symbol ID drift
-          // when a single line was inserted above, silently dropping mappings.
-          // Same-named same-kind symbols in one file are disambiguated by an
-          // occurrence suffix (::#2, ::#3, ...) computed below, which is
-          // deterministic for the builtin extractor (symbols are emitted in
-          // line order) and does not depend on the absolute line number.
+          // Full scans use deterministic signature-sorted IDs; these guards
+          // only skip repeated observations from overlapping extractors.
           const baseFile = escFqn(sym.file);
           const baseName = escFqn(sym.name);
-          const dupKey = `${sym.file}\u0000${sym.kind}`;
-          let nameCounts = fileDupCounts.get(dupKey);
-          if (!nameCounts) {
-            nameCounts = new Map<string, number>();
-            fileDupCounts.set(dupKey, nameCounts);
-          }
-          const nameKey = `${baseName}\u0000${sym.kind}`;
 
           // Exact-duplicate guard: same file::name AND same signature as an
           // earlier occurrence in this scan = the same definition reported
@@ -177,11 +263,8 @@ export async function scanProject(
           }
           sigSet.add(sigHere);
 
-          const occurrence = (nameCounts.get(nameKey) ?? 0) + 1;
-          nameCounts.set(nameKey, occurrence);
-          const suffix = occurrence > 1 ? `::#${occurrence}` : '';
-          const fqn = `${baseFile}::${baseName}${suffix}`;
-          const id = symbolId(lang, fqn, sym.kind);
+          const fqn = `${baseFile}::${baseName}`;
+          const id = fullScan ? currentIds.get(sym) : symbolId(sym.language, fqn, sym.kind);
           // Skip symbols that produce an empty ID (invalid/missing data from codegraph)
           if (!id) continue;
           const rawSig = sym.raw_signature ?? sym.signature ?? '';
@@ -189,10 +272,13 @@ export async function scanProject(
 
           scannedIds.add(id);
 
-          const existing = db.prepare('SELECT id, signature, raw_signature FROM symbols WHERE id = ?').get(id) as
-            | { id: string; signature: string; raw_signature: string }
+          const existing = db.prepare('SELECT id, signature, raw_signature, body_hash FROM symbols WHERE id = ?').get(id) as
+            | { id: string; signature: string; raw_signature: string; body_hash: string }
             | undefined;
 
+          if (existing) {
+            db.prepare("DELETE FROM changelog WHERE symbol_id = ? AND change_type = 'deleted' AND old_sig = '__stale__'").run(id);
+          }
           if (!existing) {
             upsertSymbol(db, {
               id,
@@ -202,6 +288,7 @@ export async function scanProject(
               location: `${sym.file}:${sym.line}`,
               signature: sig,
               raw_signature: rawSig,
+              body_hash: contentHash(sym.body ?? ''),
             });
             // Record a 'created' changelog entry for the newly discovered symbol.
             recordSymbolCreated(db, id, sig);
@@ -215,6 +302,7 @@ export async function scanProject(
               location: `${sym.file}:${sym.line}`,
               signature: sig,
               raw_signature: rawSig,
+              body_hash: contentHash(sym.body ?? ''),
             });
             // Record changelog entry so docrelayDiff and the changelog table
             // surface what changed between scans.
@@ -242,6 +330,21 @@ export async function scanProject(
                 console.warn(`DocRelay: markSignatureChanged returned false for ${id} (race condition?) — changelog entry inserted directly`);
               }
             }
+          } else {
+            const nextBodyHash = contentHash(sym.body ?? '');
+            if (existing.body_hash && nextBodyHash && existing.body_hash !== nextBodyHash) {
+              upsertSymbol(db, {
+                id, name: sym.name, kind: mapKind(sym.kind), project: codeDir,
+                location: `${sym.file}:${sym.line}`, signature: sig, raw_signature: rawSig, body_hash: nextBodyHash,
+              });
+              markImplementationChanged(db, id);
+              updatedSymbols++;
+            } else if (existing.body_hash !== nextBodyHash) {
+              upsertSymbol(db, {
+                id, name: sym.name, kind: mapKind(sym.kind), project: codeDir,
+                location: `${sym.file}:${sym.line}`, signature: sig, raw_signature: rawSig, body_hash: nextBodyHash,
+              });
+            }
           }
 
           // ── Inline doc_section collection ────────────────────────────────
@@ -256,6 +359,7 @@ export async function scanProject(
               const anchor = 'inline:' + sym.name;
               const docId = docSectionId(sym.file, anchor);
               if (docId) {
+                observedInlineDocIds.add(docId);
                 upsertDocSection(db, {
                   id: docId,
                   file: sym.file,
@@ -314,12 +418,21 @@ export async function scanProject(
   // Store an unambiguous ISO-8601 UTC timestamp so `since` parsing has no
   // timezone ambiguity. (Legacy `datetime('now')` values remain readable via
   // parseLastScanAt, which normalizes both formats to a UTC epoch.)
-  const scanEndIso = new Date().toISOString();
-  db.prepare(
-    "INSERT INTO metadata (key, value, updated_at) VALUES ('last_scan_at', ?, datetime('now')) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
-  ).run(scanEndIso);
+  if (failedDirs.length === 0) {
+    const scanEndIso = new Date().toISOString();
+    db.prepare(
+      "INSERT INTO metadata (key, value, updated_at) VALUES ('last_scan_at', ?, datetime('now')) ON CONFLICT (key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at"
+    ).run(scanEndIso);
+  }
+  if (fullScan && failedDirs.length === 0 && !scanTruncated) {
+    db.prepare("INSERT INTO metadata (key, value) VALUES ('last_complete_symbol_ids', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(JSON.stringify([...scannedIds]));
+    db.prepare("INSERT INTO metadata (key, value) VALUES ('last_complete_inline_doc_ids', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(JSON.stringify([...observedInlineDocIds]));
+  }
 
-  return { totalSymbols: existingSymbols.size, newSymbols, updatedSymbols, failedDirs, scannedIds: [...scannedIds] };
+  const complete = fullScan && failedDirs.length === 0 && !scanTruncated;
+  return { totalSymbols: existingSymbols.size, newSymbols, updatedSymbols, migratedSymbols, failedDirs, complete, ...(complete ? { observedIds: [...scannedIds], observedInlineDocIds: [...observedInlineDocIds] } : {}), scannedIds: [...scannedIds] };
 }
 
 function mapKind(kind: string): 'function' | 'class' | 'module' | 'api_endpoint' | 'type' | 'interface' | 'variable' | 'unknown' {

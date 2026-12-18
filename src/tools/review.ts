@@ -3,6 +3,7 @@ import type Database from 'better-sqlite3';
 import fs from 'node:fs';
 import path from 'node:path';
 import { assertDbOpen } from '../db/connection.js';
+import { ignoredDocTypes } from '../db/docs.js';
 import { escapeRegex, validatePath } from '../utils/fs.js';
 
 export interface ReviewReport {
@@ -101,9 +102,8 @@ function findImplied(db: Database.Database, projectRoot: string): { references: 
   }
 
   // Get all docs with their content (capped to prevent memory exhaustion on large projects)
-  const docRows = db.prepare("SELECT id, file, anchor FROM doc_sections WHERE doc_type = 'standalone' LIMIT 50000").all() as
+    const docRows = db.prepare("SELECT id, file, anchor FROM doc_sections WHERE doc_type = 'standalone' LIMIT 50000").all() as
     { id: string; file: string; anchor: string }[];
-
   // Get existing mapping pairs (capped to prevent memory exhaustion)
   const mapRows = db.prepare(`
     SELECT s.name AS symbol_name, d.file AS doc_file, d.anchor AS doc_anchor
@@ -223,19 +223,20 @@ function findImplied(db: Database.Database, projectRoot: string): { references: 
   return { references, skippedFiles };
 }
 
-/** Find mappings with review_status = 'auto' (not yet confirmed or rejected by human/AI). */
 function findUnreviewed(db: Database.Database): UnreviewedMapping[] {
-  return db.prepare(`
+  const rows = db.prepare(`
     SELECT m.symbol_id AS symbolId, s.name AS symbolName,
            m.doc_id AS docId, d.file AS docFile, d.anchor AS docAnchor,
-           m.review_status AS reviewStatus, m.rel_type AS relType
+           m.review_status AS reviewStatus, m.rel_type AS relType, d.doc_type AS docType
     FROM mappings m
     JOIN symbols s ON s.id = m.symbol_id
     JOIN doc_sections d ON d.id = m.doc_id
     WHERE m.review_status = 'auto'
     ORDER BY s.name
     LIMIT 10000
-  `).all() as UnreviewedMapping[];
+  `).all() as Array<UnreviewedMapping & { docType: string }>;
+  const ignored = ignoredDocTypes(db);
+  return rows.filter((row) => !ignored.has(row.docType)).map(({ docType: _docType, ...row }) => row);
 }
 
 export function docrelayReview(db: Database.Database, projectRoot: string): ReviewReport {

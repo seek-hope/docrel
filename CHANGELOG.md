@@ -4,6 +4,86 @@ All notable changes to DocRelay are documented here. The format is based on
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project
 adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- Durable, commit-able `.docrelay/baseline.json`: `check --fresh` rebuilds
+  current observations and verifies them without relying on a local SQLite
+  changelog. `check --accept`, successful sync, and explicit `ack` advance
+  the accepted state; CI and pre-commit/pre-push hooks use fresh checks.
+- Conservative rename/move identity migration with deterministic overload
+  IDs, old-ID aliases, and preservation of mappings, review history,
+  changelog, and inline sections. Incremental scans upgrade when identity
+  evidence is incomplete; ambiguous candidates remain unmerged.
+- Normalized implementation fingerprints detect body-only changes for
+  semantic review. Status distinguishes total links, strong links, and
+  monitored-document coverage. Go and Rust inline comments are collected.
+- Baseline validity and drift are included in the 14-point health check;
+  shields output distinguishes unverified state from stale documentation.
+- `ack --removed` completes deleted-code/doc review; confirmed and rejected
+  mappings are durable across fresh clones. Baseline publication is
+  atomic and rejects stale concurrent review snapshots. `status` reports
+  durable verification separately from local SQLite status.
+
+### Fixed
+- Fresh CI clones no longer report every document in sync merely because
+  their newly-created local database contains no change history.
+- Weak fuzzy mappings cannot rewrite standalone documents. Inline sync
+  leaves prose untouched when only the implementation changed. Externally
+  edited standalone content is reported as checked, never as an automatic
+  rewrite, and still requires explicit baseline acknowledgement.
+- Multiline constants use the same complete signature capture during
+  discovery and sync, preventing duplicated continuation lines.
+- Auto-link heading boundaries exclude hyphenated CLI options, and explicit
+  path/environment-variable references no longer become code mappings.
+- Updated vulnerable dependencies, including MCP SDK and Zod; `npm audit`
+  reports zero known vulnerabilities.
+- Mapping decisions never advance code/prose hashes. A shared symbol snapshot
+  advances only after all locally stale sections referencing it are reviewed.
+- Fresh verification fails closed on unreadable sources, stale index rows,
+  directory failures, and source/document file-limit truncation. Fingerprints
+  preserve literal whitespace while normalizing code whitespace/comments.
+  Expression-bodied arrows and regex literals are fingerprinted; truncated
+  function signatures or bodies make extraction incomplete. Long type and
+  interface declarations are captured structurally.
+- `generated_docs` and `architecture_docs` classify real scanned sections,
+  activating their configured sync strategies. Interface/type inline docs
+  are never mechanically rewritten with duplicated declaration fields.
+- CLI/MCP project discovery walks up to the nearest config unless
+  `DOCRELAY_PROJECT_ROOT` is set. Exactly 5,000 readable files remain a
+  complete scan; only an actual extra candidate marks truncation.
+- `status.docCoverage` exposes monitored coverage separately for inline,
+  standalone, generated, and architecture documentation.
+- Dogfood mappings now cover core check/health/baseline functions through
+  confirmed relationships and reject local-variable false positives.
+- `impact --format ci` and `health --format ci` emit GitHub annotations; file-
+  scoped checks report `globalPassed` separately from scoped `passed`.
+- Structural signature and implementation scanning now handles Python multiline
+  headers and annotated single-line bodies, nested arrow function types,
+  expression/ternary bodies, comments, regular expressions, and string
+  delimiters. Python/Go/Rust inline sync preserves native syntax and indentation.
+  Generated regeneration refreshes all parsed sibling-section hashes; multiline
+  typed/async arrow standalone signatures, including trailing commas, can be
+  mechanically replaced. JSDoc regeneration preserves independent line comments,
+  post-tag narrative, and blank comment lines without post-sync hash drift.
+  Prose-only standalone review is independent of filesystem timestamp precision.
+- Rebuilt databases restore explicit confirmed/rejected review state before
+  auto-link evidence refresh. Confirmed weak relationships retain cascade
+  eligibility. `ignore` excludes the type across ingestion, monitoring,
+  review, stale accounting, and baseline acceptance. Incomplete CodeGraph
+  indexes fall back to builtin, official installation paths are accepted,
+  and CLI/MCP health checks probe the actual CodeGraph client.
+
+### Changed
+- Strict verification fails closed when no accepted baseline exists.
+  Commit `.docrelay/config.yaml` and `.docrelay/baseline.json`; the database
+  and generated local state remain uncommitted. Mechanical synchronization
+  is explicitly distinct from human/agent semantic review.
+- `scan --dry-run` is fully read-only; incomplete scans cannot drive GC,
+  advance scan watermarks, or produce a verified fresh-check result.
+- SQLite schema v8 preserves review state and adds doc aliases; early v7
+  databases created before that table upgrade automatically.
+
 ## [0.3.1] - 2026-09-28
 
 ### Fixed

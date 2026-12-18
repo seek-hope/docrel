@@ -74,14 +74,14 @@ Notes:
 | Tool | Purpose |
 |------|---------|
 | `docrelay_status` | Health dashboard (symbols, docs, sync %) |
-| `docrelay_check` | Find stale documentation (`strict`, `file` options) |
+| `docrelay_check` | Verify against the durable baseline (`fresh`, `accept`, `strict`, `file`) |
 | `docrelay_impact` | Docs affected by changed files |
 | `docrelay_sync` | Sync docs for one symbol |
 | `docrelay_sync_all` | Sync every stale doc section |
 | `docrelay_link` | Create/delete symbol↔doc mappings |
 | `docrelay_confirm` | Confirm auto-generated mappings |
 | `docrelay_reject` | Reject auto-generated mappings |
-| `docrelay_ack` | Acknowledge stale doc sections as accurate |
+| `docrelay_ack` | Acknowledge reviewed accurate sections (`doc_id`, `all`) or removals (`removed_id`) |
 | `docrelay_diff` | Change history for a symbol |
 | `docrelay_history` | Audit trail of confirm/reject decisions |
 | `docrelay_scan` | Rescan codebase and docs, re-link |
@@ -90,7 +90,7 @@ Notes:
 | `docrelay_watch` | List paths the CLI watcher would watch |
 | `docrelay_watch_status` | Watcher state (events, errors, last event) |
 | `docrelay_refresh` | Lightweight incremental poll for agents |
-| `docrelay_health` | 13-point system health check |
+| `docrelay_health` | 14-point system health check |
 
 ## Recommended agent workflow
 
@@ -98,9 +98,11 @@ Notes:
 2. **After editing code** — call `docrelay_impact` with the changed files to
    learn which doc sections reference the touched symbols.
 3. **Apply updates** — call `docrelay_sync` per symbol (or `sync_all`), then
-   review what changed with `git diff`.
-4. **Before committing** — the pre-commit hook runs `check --strict`
-   automatically; keep mappings honest with `docrelay_review`.
+   review what changed with `git diff`. Use `docrelay_confirm`/`reject` for
+   mapping decisions and `docrelay_ack` only for reviewed prose or removals.
+4. **Before committing** — the pre-commit hook runs `check --strict --fresh`
+   automatically; keep mappings honest with `docrelay_review`. Commit the
+   accepted `.docrelay/baseline.json` after `sync`/reviewed `ack`.
 
 ## Without MCP
 

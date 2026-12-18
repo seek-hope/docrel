@@ -2,7 +2,7 @@
 import type Database from 'better-sqlite3';
 import type { SymbolRow } from '../db/symbols.js';
 import type { ParsedDocSection } from './doc-parser.js';
-import { createMapping } from '../db/mappings.js';
+import { createMapping, type MappingRow } from '../db/mappings.js';
 import { upsertDocSection } from '../db/docs.js';
 import { docSectionId, contentHash } from '../utils/hash.js';
 import { escapeRegex } from '../utils/fs.js';
@@ -120,7 +120,7 @@ export interface SymbolProfile {
   /** (?:^|\b)nameClean(?:\b|$) case-insensitive — shared by the heading and
    *  body-text rules (no /g flag, so reuse across .test() calls is safe). */
   wordRe: RegExp;
-  /** nameClean.length >= 4 && isCodeLikeIdentifier(nameClean) — body-text gate. */
+  /** Name must have identifier structure for strong prose-heading evidence. */
   codeLike: boolean;
   hasLocation: boolean;
   fileStemLower: string;
@@ -160,7 +160,7 @@ export function buildSymbolProfile(symbol: SymbolRow): SymbolProfile {
     nameClean,
     nameCleanLower: nameClean.toLowerCase(),
     nameNorm: normalize(nameClean),
-    wordRe: new RegExp('(?:^|\\b)' + escapeRegex(nameClean) + '(?:\\b|$)', 'i'),
+    wordRe: new RegExp('(?:^|[^\\w$-])' + escapeRegex(nameClean) + '(?![\\w$-])', 'i'),
     codeLike: nameClean.length >= 4 && isCodeLikeIdentifier(nameClean),
     hasLocation: location.length > 0,
     fileStemLower: location ? fileStem(location.split('/').pop() || location) : '',
@@ -258,14 +258,10 @@ export function scoreProfile(
 
     switch (ref.refType) {
       case 'backtick':
-        if (refEq) best = Math.max(best, 0.9);
+        if (refEq && isExplicitCodeRef(ref.symbolName)) best = Math.max(best, 0.9);
         break;
       case 'link':
-        // Explicit `link:`/`xref:` annotations are deliberate documentation
-        // evidence, as strong as a backtick quote. ingestDocSections already
-        // weighted them 0.9, and without this case the prune pass scored
-        // them 0 and deleted explicit annotations every scan.
-        if (refEq) best = Math.max(best, 0.9);
+        if (refEq && isExplicitCodeRef(ref.symbolName)) best = Math.max(best, 0.9);
         break;
       case 'codeblock':
         if (refEq) best = Math.max(best, 0.7);
@@ -329,6 +325,10 @@ function isIdentifierLikeToken(token: string): boolean {
   return false;
 }
 
+function isExplicitCodeRef(ref: string): boolean {
+  return !/[\\/]/.test(ref) && !/^[A-Z][A-Z0-9_]+$/.test(ref) && !/^--/.test(ref);
+}
+
 /** Check if a symbol name looks like a code identifier rather than a common
  *  English word. Matches CamelCase, PascalCase, or snake_case names.
  *  All-lowercase single words (even long ones like 'authentication') are
@@ -362,6 +362,7 @@ export function fastScoreProfile(sp: SymbolProfile, cp: SectionProfile): number 
   const symName = sp.row.name;
   for (const ref of cp.refs) {
     if ((ref.refType === 'backtick' || ref.refType === 'link') &&
+        isExplicitCodeRef(ref.symbolName) &&
         (ref.refClean === sp.nameClean ||
          ref.refClean === symName ||
          ref.symbolName === symName ||
@@ -497,6 +498,7 @@ function tryCreateMapping(
   confidence: number,
   existingKeys: Set<string>,
   counters: { high: number; medium: number; low: number; alreadyLinked: number },
+  decision?: 'confirmed' | 'rejected',
 ): boolean {
   const mappingKey = `${symbol.id}::${docId}::describes`;
   if (existingKeys.has(mappingKey)) {
@@ -520,7 +522,7 @@ function tryCreateMapping(
       symbol_id: symbol.id,
       doc_id: docId,
       rel_type: 'describes',
-      review_status: 'auto',
+      review_status: decision ?? 'auto',
       confidence,
     });
     existingKeys.add(mappingKey);
@@ -562,6 +564,8 @@ export function autoLink(
   symbols: SymbolRow[],
   docSections: ParsedDocSection[],
   minConfidence: number = 0.5,
+  protectedMappings: ReadonlySet<string> = new Set(),
+  reviewDecisions: ReadonlyMap<string, 'confirmed' | 'rejected'> = new Map(),
 ): AutoLinkResult {
   if (minConfidence < 0 || minConfidence > 1) {
     throw new Error(`minConfidence must be between 0.0 and 1.0, got ${minConfidence}`);
@@ -578,6 +582,19 @@ export function autoLink(
   const existingStmt = db.prepare('SELECT symbol_id, doc_id, rel_type FROM mappings');
   for (const row of existingStmt.iterate() as IterableIterator<{ symbol_id: string; doc_id: string; rel_type: string }>) {
     existingKeys.add(`${row.symbol_id}::${row.doc_id}::${row.rel_type}`);
+  }
+
+  for (const [key, decision] of reviewDecisions) {
+    const [symbolId, docId, relType] = key.split('\0');
+    const mappingKey = `${symbolId}::${docId}::${relType}`;
+    if (existingKeys.has(mappingKey)) continue;
+    try {
+      createMapping(db, { symbol_id: symbolId, doc_id: docId, rel_type: relType as MappingRow['rel_type'], review_status: decision });
+      existingKeys.add(mappingKey);
+    } catch {
+      // The complete pipeline restores only decisions with observed endpoints.
+      // Direct callers may supply historical decisions whose endpoints are gone.
+    }
   }
 
   const AUTO_LINK_TIMEOUT_MS = 30_000;
@@ -630,7 +647,7 @@ export function autoLink(
       const docId = tryDocSectionId(cp.section);
       if (!docId) continue;
 
-      if (tryCreateMapping(db, sp.row, docId, conf, existingKeys, counters)) {
+      if (tryCreateMapping(db, sp.row, docId, conf, existingKeys, counters, reviewDecisions.get(`${sp.row.id}\0${docId}\0describes`))) {
         linkedSymbolIds.add(sp.row.id);
       }
     }
@@ -660,7 +677,7 @@ export function autoLink(
       const docId = tryDocSectionId(cp.section);
       if (!docId) continue;
 
-      tryCreateMapping(db, sp.row, docId, score.confidence, existingKeys, counters);
+      tryCreateMapping(db, sp.row, docId, score.confidence, existingKeys, counters, reviewDecisions.get(`${sp.row.id}\0${docId}\0describes`));
     }
   }
 
@@ -673,7 +690,7 @@ export function autoLink(
   // THIS run are eligible; confirmed/rejected rows are never touched, and
   // a timed-out partial run prunes nothing.
   const pruned = completed
-    ? pruneUnjustifiedAutoMappings(db, symbolProfiles, sectionProfiles, minConfidence)
+    ? pruneUnjustifiedAutoMappings(db, symbolProfiles, sectionProfiles, minConfidence, protectedMappings)
     : 0;
 
   return {
@@ -697,6 +714,7 @@ function pruneUnjustifiedAutoMappings(
   symbolProfiles: SymbolProfile[],
   sectionProfiles: SectionProfile[],
   minConfidence: number,
+  protectedMappings: ReadonlySet<string>,
 ): number {
   const spById = new Map<string, SymbolProfile>();
   for (const sp of symbolProfiles) spById.set(sp.row.id, sp);
@@ -723,6 +741,7 @@ function pruneUnjustifiedAutoMappings(
   const del = db.prepare("DELETE FROM mappings WHERE symbol_id = ? AND doc_id = ? AND rel_type = 'describes' AND review_status = 'auto'");
   db.transaction(() => {
     for (const row of candidates) {
+      if (protectedMappings.has(`${row.symbol_id}\0${row.doc_id}\0describes`)) continue;
       const sp = spById.get(row.symbol_id);
       const cp = cpByDocId.get(row.doc_id);
       if (!sp || !cp) continue; // pair not re-evaluated this run — keep
@@ -834,9 +853,9 @@ export function ingestDocSections(
         existing.file === section.file &&
         existing.anchor === section.anchor &&
         existing.content_hash === hash &&
-        existing.doc_type === 'standalone';
+        existing.doc_type === (section.doc_type ?? 'standalone');
       if (!unchanged) {
-        upsertDocSection(db, { id, file: section.file, anchor: section.anchor, content_hash: hash, doc_type: 'standalone' });
+        upsertDocSection(db, { id, file: section.file, anchor: section.anchor, content_hash: hash, doc_type: section.doc_type ?? 'standalone' });
       }
       if (!existing) newDocs++;
 

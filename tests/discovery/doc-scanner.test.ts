@@ -15,6 +15,24 @@ describe('scanDocs missing-path handling', () => {
     fs.rmSync(tmpDir, { recursive: true, force: true });
   });
 
+  it('classifies single files and nested paths, with generated taking precedence', async () => {
+    fs.mkdirSync(path.join(tmpDir, 'docs', 'adr'), { recursive: true });
+    fs.mkdirSync(path.join(tmpDir, 'docs', 'api'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, 'docs', 'adr', 'one.md'), '# Decision\n');
+    fs.writeFileSync(path.join(tmpDir, 'docs', 'api', 'index.md'), '# API\n');
+    fs.writeFileSync(path.join(tmpDir, 'README.md'), '# Project\n');
+    const { sections } = await scanDocs(['docs', 'README.md'], tmpDir, {
+      generated: ['docs', 'README.md'], architecture: ['docs/adr'],
+    });
+    expect(sections.map((section) => [section.file, section.doc_type]).sort()).toEqual([
+      ['README.md', 'generated'], ['docs/adr/one.md', 'generated'], ['docs/api/index.md', 'generated'],
+    ].sort());
+    const architecture = await scanDocs(['docs/adr'], tmpDir, { architecture: ['docs/adr'] });
+    expect(architecture.sections[0].doc_type).toBe('architecture');
+    const standalone = await scanDocs(['docs/adr'], tmpDir);
+    expect(standalone.sections[0].doc_type).toBe('standalone');
+  });
+
   it('reports nonexistent configured paths as skippedMissing, not failedFiles', async () => {
     const { report } = await scanDocs(['docs', 'README.md'], tmpDir);
     expect(report.skippedMissing).toEqual(['docs', 'README.md']);
@@ -347,4 +365,22 @@ describe('scanDocs fault-injected fs failures', () => {
     const { sections } = await scanDocs(['README.md'], tmpDir);
     expect(sections).toEqual([]);
   });
+
+  it('accepts exactly the file cap when every document was observed', async () => {
+    const docs = path.join(tmpDir, 'docs');
+    fs.mkdirSync(docs, { recursive: true });
+    for (let i = 0; i < 5000; i++) fs.writeFileSync(path.join(docs, `f${String(i).padStart(4, '0')}.md`), '');
+    const { report } = await scanDocs(['docs'], tmpDir);
+    expect(report.totalFiles).toBe(5000);
+    expect(report.complete).toBe(true);
+  }, 30_000);
+
+  it('marks traversal incomplete at the file cap instead of verifying a partial tree', async () => {
+    const docs = path.join(tmpDir, 'docs');
+    fs.mkdirSync(docs, { recursive: true });
+    for (let i = 0; i <= 5000; i++) fs.writeFileSync(path.join(docs, `f${String(i).padStart(4, '0')}.md`), '');
+    const { report } = await scanDocs(['docs'], tmpDir);
+    expect(report.totalFiles).toBe(5000);
+    expect(report.complete).toBe(false);
+  }, 30_000);
 });

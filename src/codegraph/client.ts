@@ -1,4 +1,5 @@
 // src/codegraph/client.ts
+import os from 'node:os';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { StdioClientTransport } from '@modelcontextprotocol/sdk/client/stdio.js';
 import { validateCommandSafety } from '../utils/command.js';
@@ -54,6 +55,8 @@ export class CodegraphClient {
   private connectPromise: Promise<void> | null = null;
   private connectGeneration = 0;
   private livenessInProgress = false;
+  private availability?: Promise<boolean>;
+  private transports = new Set<StdioClientTransport>();
   /** Last ~20 stderr lines from the codegraph server (see doConnect) — used
    *  to replace misleading "output format may have changed" warnings with the
    *  actual cause (e.g. the project has no index). */
@@ -154,6 +157,7 @@ export class CodegraphClient {
           if (this.client === currentClient) {
             this.client = null;
           }
+          throw new Error('codegraph liveness check failed');
         }
       } finally {
         this.livenessInProgress = false;
@@ -232,7 +236,8 @@ export class CodegraphClient {
       // a malicious binary placed in an earlier PATH entry to pass the check.
       const allowedPrefixes = ['/usr/bin/', '/usr/local/bin/', '/usr/lib/node_modules/.bin/', '/opt/', '/run/current-system/sw/bin/'];
       // Also accept common user-level node_modules bin paths
-      if (!allowedPrefixes.some((p) => cmd.startsWith(p)) &&
+      const homePrefix = cmd.startsWith(`${os.homedir()}/.codegraph/versions/`);
+      if (!allowedPrefixes.some((p) => cmd.startsWith(p)) && !homePrefix &&
           !/\/(\.local\/share|\.npm|\.nvm)\//.test(cmd)) {
         throw new Error(`codegraph resolved to unexpected path: ${cmd}`);
       }
@@ -273,6 +278,7 @@ export class CodegraphClient {
       // under DOCRELAY_DEBUG.
       stderr: 'pipe',
     });
+    this.transports.add(transport);
 
     let stderrPartial = '';
     const debug = process.env.DOCRELAY_DEBUG === '1' || process.env.DOCRELAY_DEBUG === 'true';
@@ -384,7 +390,8 @@ export class CodegraphClient {
       const fs = await import('node:fs');
       const realBin = fs.realpathSync(whichOut);
       const allowedPrefixes = ['/usr/bin/', '/usr/local/bin/', '/usr/lib/node_modules/.bin/', '/opt/', '/run/current-system/sw/bin/'];
-      if (!allowedPrefixes.some((p) => realBin.startsWith(p)) &&
+      const homePrefix = realBin.startsWith(`${os.homedir()}/.codegraph/versions/`);
+      if (!allowedPrefixes.some((p) => realBin.startsWith(p)) && !homePrefix &&
           !/\/(\.local\/share|\.npm|\.nvm)\//.test(realBin)) {
         return (this._preflightResult = 'Codegraph resolved to unexpected path — rejected for safety');
       }
@@ -430,6 +437,13 @@ export class CodegraphClient {
   }
 
   async isAvailable(timeoutMs = CONNECT_TIMEOUT_MS): Promise<boolean> {
+    if (this.availability) return this.availability;
+    const probe = this.probeAvailability(timeoutMs);
+    this.availability = probe;
+    return probe;
+  }
+
+  private async probeAvailability(timeoutMs = CONNECT_TIMEOUT_MS): Promise<boolean> {
     let timer: NodeJS.Timeout | undefined;
 
     // Run preflight — if codegraph isn't available, skip the full connect attempt
@@ -447,7 +461,9 @@ export class CodegraphClient {
 
     try {
       await Promise.race([
-        this.connect(),
+        this.connect().then(() => {
+          if (!this.client) throw new Error('codegraph client unavailable');
+        }),
         new Promise<never>((_, reject) => {
           timer = setTimeout(() => reject(new Error('timeout')), timeoutMs);
         }),
@@ -456,10 +472,7 @@ export class CodegraphClient {
     } catch (err) {
       console.warn('DocRelay: codegraph connection failed — falling back to built-in extractor:', err instanceof Error ? err.message : err);
       this.connectGeneration++;
-      if (this.client) {
-        this.client.close().catch(() => {});
-        this.client = null;
-      }
+      await this.close();
       return false;
     } finally {
       if (timer) clearTimeout(timer);
@@ -580,13 +593,18 @@ export class CodegraphClient {
   }
 
   async close(): Promise<void> {
-    if (this.client) {
-      try {
-        await this.client.close();
-      } finally {
-        this.client = null;
-      }
+    this.connectGeneration++;
+    const pending = this.client;
+    this.client = null;
+    if (pending) {
+      try { await pending.close(); } catch { /* best effort */ }
     }
+    const transports = [...this.transports];
+    this.transports.clear();
+    await Promise.all(transports.map(async (transport) => {
+      try { await transport.close(); } catch { /* best effort */ }
+    }));
+    this.availability = undefined;
   }
 
   private parseExploreOutput(content: string): ExploreResult {

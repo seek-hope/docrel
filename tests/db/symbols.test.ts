@@ -262,6 +262,25 @@ describe('upsertSymbol / markSignatureChanged guards', () => {
     expect(row.m).toBe('{}');
   });
 
+  it('preserves identity metadata when callers omit metadata', () => {
+    const id = symbolId('ts', 'src/a.ts::login', 'function');
+    upsertSymbol(db, { id, name: 'login', kind: 'function', metadata: { identity: { evidence: 'same_body' } } });
+    const row = upsertSymbol(db, { id, name: 'login', kind: 'function', signature: 'next' });
+    expect(JSON.parse(row.metadata)).toEqual({ identity: { evidence: 'same_body' } });
+    const replaced = upsertSymbol(db, { id, name: 'login', kind: 'function', metadata: { custom: true } });
+    expect(JSON.parse(replaced.metadata)).toEqual({ custom: true });
+  });
+
+  it('resolves alias chains without looping on corrupt cycles', () => {
+    const target = upsertSymbol(db, { id: 'target', name: 'target', kind: 'function' });
+    db.prepare("INSERT INTO symbol_aliases (old_id, symbol_id) VALUES ('old', 'target')").run();
+    expect(getSymbol(db, 'old')).toEqual(target);
+    db.pragma('foreign_keys = OFF');
+    db.prepare("INSERT INTO symbol_aliases (old_id, symbol_id) VALUES ('cycle-a', 'cycle-b'), ('cycle-b', 'cycle-a')").run();
+    db.pragma('foreign_keys = ON');
+    expect(getSymbol(db, 'cycle-a')).toBeUndefined();
+  });
+
   it('markSignatureChanged warns and returns false for a missing symbol', () => {
     const warnSpy = vi.spyOn(console, 'warn').mockImplementation(() => {});
 

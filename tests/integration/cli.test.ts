@@ -88,6 +88,17 @@ describe('CLI smoke', () => {
     expect(validate.code).toBe(0);
   });
 
+  it('discovers project configuration from a nested working directory', () => {
+    expect(run(['init', '--no-hooks', '--no-scan', '--no-integrate'], tmpDir).code).toBe(0);
+    fs.writeFileSync(path.join(tmpDir, '.docrelay', 'config.yaml'), 'version: 1\nproject: expected-parent\ndoc_dirs: [guide]\ncode_dirs: [lib]\n');
+    const nested = path.join(tmpDir, 'sub', 'deep');
+    fs.mkdirSync(nested, { recursive: true });
+    const shown = run(['config', 'show'], nested);
+    expect(shown.code, shown.stdout + shown.stderr).toBe(0);
+    expect(shown.stdout).toContain('project: expected-parent');
+    expect(shown.stdout).toContain('- guide');
+  });
+
   it('full flow: init → scan → status → check → review → backup → gc', { timeout: 120_000 }, () => {
     expect(run(['init', '--no-hooks', '--no-scan', '--no-integrate'], tmpDir).code).toBe(0);
 
@@ -106,6 +117,7 @@ describe('CLI smoke', () => {
     expect(statusMd.code).toBe(0);
     expect(statusMd.stdout).toContain('## DocRelay Status');
 
+    expect(run(['check', '--accept'], tmpDir).code).toBe(0);
     const check = run(['check', '--strict'], tmpDir);
     expect(check.code).toBe(0);
 
@@ -125,6 +137,7 @@ describe('CLI smoke', () => {
   it('check --strict exits 1 when docs are stale and --file filters correctly', { timeout: 120_000 }, () => {
     expect(run(['init', '--no-hooks', '--no-scan', '--no-integrate'], tmpDir).code).toBe(0);
     expect(run(['scan'], tmpDir).code).toBe(0);
+    expect(run(['check', '--accept'], tmpDir).code).toBe(0);
 
     // Flip every doc section to stale directly in the DB (no CLI command
     // marks docs stale on demand; scan-driven staleness is covered elsewhere).
@@ -168,7 +181,7 @@ describe('CLI smoke', () => {
     const payload = JSON.parse(r.stdout) as { schemaVersion: number; label: string; message: string; color: string };
     expect(payload.schemaVersion).toBe(1);
     expect(payload.label).toBe('docs');
-    expect(['in sync', expect.stringContaining('stale')]).toContainEqual(payload.message);
+    expect(['in sync', 'unverified', expect.stringContaining('stale')]).toContainEqual(payload.message);
   });
 
   it('history lists decisions recorded by confirm --all', { timeout: 120_000 }, () => {

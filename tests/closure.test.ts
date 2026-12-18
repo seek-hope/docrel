@@ -207,7 +207,7 @@ describe('core closure: signature change, stable IDs, gc, multi-line signatures'
       upsertDocSection(db, { id: docId, file: 'docs/deleted.md', doc_type: 'standalone', status: 'in_sync' });
       createMapping(db, { symbol_id: symId, doc_id: docId, rel_type: 'describes', review_status: 'auto' });
       // Symbol not present in the scan → first miss.
-      const report = docrelayGc(db, { scannedIds: [], totalSymbols: 0, newSymbols: 0, updatedSymbols: 0, failedDirs: [] }, false);
+      const report = docrelayGc(db, { scannedIds: [], observedIds: [], complete: true, totalSymbols: 0, newSymbols: 0, updatedSymbols: 0, failedDirs: [] }, false);
 
       expect(report.symbolsMarkedStale).toBe(1);
       // Doc is now stale.

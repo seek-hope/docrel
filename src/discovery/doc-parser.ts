@@ -12,6 +12,7 @@ export interface ParsedDocSection {
   anchor: string;
   content: string;
   codeRefs: CodeRef[];
+  doc_type?: 'standalone' | 'generated' | 'architecture';
 }
 
 export interface DocParser {

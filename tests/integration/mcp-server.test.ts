@@ -100,8 +100,9 @@ describe('MCP server (in-process)', () => {
     expect(status.totalDocs).toBe(0);
 
     const check = JSON.parse(textOf(await client.callTool({ name: 'docrelay_check', arguments: {} }))) as
-      { passed: boolean };
-    expect(check.passed).toBe(true);
+      { passed: boolean; verification: string };
+    expect(check.passed).toBe(false);
+    expect(check.verification).toBe('baseline_missing');
   });
 
   it('scan discovers symbols and docs, then status reflects them', async () => {
@@ -118,6 +119,7 @@ describe('MCP server (in-process)', () => {
 
   it('check file-filter recomputes passed from the filtered set', async () => {
     await client.callTool({ name: 'docrelay_scan', arguments: { docs: true } });
+    await client.callTool({ name: 'docrelay_check', arguments: { accept: true } });
     db.prepare("UPDATE doc_sections SET status = 'stale'").run();
 
     const filtered = JSON.parse(textOf(await client.callTool({
@@ -133,11 +135,12 @@ describe('MCP server (in-process)', () => {
       arguments: { strict: true, file: 'docs/other.md' },
     }))) as { passed: boolean; summary: string };
     expect(miss.passed).toBe(true);
-    expect(miss.summary).toContain('in sync');
+    expect(miss.summary).toContain('accepted baseline');
   });
 
   it('docrelay_ack acknowledges stale sections individually and in bulk', async () => {
     await client.callTool({ name: 'docrelay_scan', arguments: { docs: true } });
+    await client.callTool({ name: 'docrelay_check', arguments: { accept: true } });
     db.prepare("UPDATE doc_sections SET status = 'stale'").run();
     const staleIds = (db.prepare("SELECT id FROM doc_sections WHERE status = 'stale' ORDER BY id").all() as Array<{ id: string }>).map((r) => r.id);
     expect(staleIds.length).toBeGreaterThanOrEqual(2);

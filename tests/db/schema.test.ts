@@ -90,6 +90,31 @@ describe('runMigrations', () => {
     expect(row.confidence).toBe(1.0);
   });
 
+  it('upgrades v6 to body fingerprints, identity aliases, and implementation history', () => {
+    const db = getDb(tmpDir);
+    runMigrations(db);
+    db.prepare("INSERT INTO symbols (id, name, kind, signature) VALUES ('s', 'login', 'function', 'old')").run();
+    db.prepare("INSERT INTO changelog (symbol_id, change_type, old_sig, new_sig) VALUES ('s', 'signature_changed', 'before', 'after')").run();
+    db.exec('ALTER TABLE symbols DROP COLUMN body_hash');
+    db.pragma('user_version = 6');
+    runMigrations(db);
+    expect(db.pragma('user_version', { simple: true })).toBe(SCHEMA_VERSION);
+    expect(db.prepare('SELECT body_hash FROM symbols WHERE id = ?').get('s')).toEqual({ body_hash: '' });
+    expect(db.prepare("SELECT change_type, old_sig FROM changelog WHERE symbol_id = 's'").get()).toEqual({ change_type: 'signature_changed', old_sig: 'before' });
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name IN ('symbol_aliases', 'doc_aliases')").all()).toHaveLength(2);
+    expect(db.pragma('foreign_key_check')).toEqual([]);
+  });
+
+  it('upgrades an early v7 database that predates doc_aliases', () => {
+    const db = getDb(tmpDir);
+    runMigrations(db);
+    db.exec('DROP TABLE doc_aliases');
+    db.pragma('user_version = 7');
+    runMigrations(db);
+    expect(db.pragma('user_version', { simple: true })).toBe(SCHEMA_VERSION);
+    expect(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name = 'doc_aliases'").get()).toEqual({ name: 'doc_aliases' });
+  });
+
   it('keeps an existing raw_signature column when re-running an old-version migration', () => {
     // Simulate a pre-V2 database: user_version reset, column already present.
     // The ALTER fails as a duplicate and the PRAGMA check must swallow it.

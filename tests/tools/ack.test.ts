@@ -10,8 +10,11 @@ import os from 'node:os';
 import { getDb, closeAllDbs } from '../../src/db/connection.js';
 import { runMigrations } from '../../src/db/schema.js';
 import { upsertDocSection, getDocSection } from '../../src/db/docs.js';
-import { docSectionId } from '../../src/utils/hash.js';
-import { docrelayAck } from '../../src/tools/ack.js';
+import { docSectionId, symbolId } from '../../src/utils/hash.js';
+import { docrelayAck, refreshAcceptedBaseline } from '../../src/tools/ack.js';
+import { upsertSymbol } from '../../src/db/symbols.js';
+import { createMapping } from '../../src/db/mappings.js';
+import { writeBaseline, compareWithBaseline, BASELINE_RELATIVE_PATH } from '../../src/sync/baseline.js';
 
 describe('docrelayAck', () => {
   let tmpDir: string;
@@ -101,5 +104,96 @@ describe('docrelayAck', () => {
 
   it('throws when neither docId nor all is given', () => {
     expect(() => docrelayAck(db, {})).toThrow('ack requires a doc id or all=true');
+  });
+
+  it('keeps multi-doc changes pending until every affected section is acknowledged', () => {
+    const first = seed('First');
+    const second = seed('Second');
+    const sid = symbolId('typescript', 'src/a.ts::login', 'function');
+    upsertSymbol(db, { id: sid, name: 'login', kind: 'function' });
+    db.prepare("INSERT INTO changelog (symbol_id, change_type, affected_docs, sync_status) VALUES (?, 'signature_changed', ?, 'pending')")
+      .run(sid, JSON.stringify([first, second]));
+    docrelayAck(db, { docId: first }, tmpDir);
+    expect(db.prepare("SELECT sync_status FROM changelog WHERE symbol_id = ?").get(sid)).toEqual({ sync_status: 'pending' });
+    docrelayAck(db, { docId: second }, tmpDir);
+    expect(db.prepare("SELECT sync_status FROM changelog WHERE symbol_id = ?").get(sid)).toEqual({ sync_status: 'applied' });
+  });
+
+  it('refreshes clean baselines and reports missing or invalid state', () => {
+    expect(refreshAcceptedBaseline(db)).toBe(false);
+    expect(refreshAcceptedBaseline(db, tmpDir)).toBe(false);
+    writeBaseline(db, tmpDir);
+    expect(refreshAcceptedBaseline(db, tmpDir)).toBe(true);
+    fs.writeFileSync(path.join(tmpDir, BASELINE_RELATIVE_PATH), '{broken');
+    expect(() => refreshAcceptedBaseline(db, tmpDir)).toThrow(/Cannot read/);
+  });
+
+  it('handles explicit removal only with a project baseline', () => {
+    expect(() => docrelayAck(db, { removedId: 'docs/guide.md#Install' })).toThrow(/project root/);
+    expect(docrelayAck(db, { removedId: 'docs/guide.md#Install' }, tmpDir).notFound).toHaveLength(1);
+    const id = seed('Removed', 'in_sync');
+    writeBaseline(db, tmpDir);
+    const result = docrelayAck(db, { removedId: 'docs/guide.md#Removed' }, tmpDir);
+    expect(result.acknowledged).toEqual([{ id, file: 'docs/guide.md', anchor: 'Removed' }]);
+    expect(() => docrelayAck(db, { removedId: id, all: true }, tmpDir)).toThrow(/mutually exclusive/);
+    seed('Removed', 'in_sync', 'docs/other.md');
+    writeBaseline(db, tmpDir);
+    expect(() => docrelayAck(db, { removedId: 'Removed' }, tmpDir)).toThrow(/matches 2 doc sections/);
+  });
+
+  it('requires a baseline for acknowledgement merges', () => {
+    const id = seed('Install');
+    expect(() => writeBaseline(db, tmpDir, new Set([id]))).toThrow('without an existing baseline');
+  });
+
+  it('accepts a documentation-only edit and advances the durable baseline', () => {
+    const docId = seed('Install', 'in_sync');
+    const sid = symbolId('typescript', 'src/a.ts::login', 'function');
+    upsertSymbol(db, { id: sid, name: 'login', kind: 'function' });
+    createMapping(db, { symbol_id: sid, doc_id: docId, rel_type: 'describes', confidence: 1 });
+    writeBaseline(db, tmpDir);
+    upsertDocSection(db, { id: docId, file: 'docs/guide.md', anchor: 'Install', doc_type: 'standalone', content_hash: 'edited' });
+    expect(compareWithBaseline(db, tmpDir).status).toBe('drift');
+    const report = docrelayAck(db, { docId }, tmpDir);
+    expect(report.acknowledged).toHaveLength(1);
+    expect(compareWithBaseline(db, tmpDir).status).toBe('clean');
+    const baseline = JSON.parse(fs.readFileSync(path.join(tmpDir, BASELINE_RELATIVE_PATH), 'utf-8')) as { docs: Array<{ content_hash: string }> };
+    expect(baseline.docs[0].content_hash).toBe('edited');
+  });
+
+  it('ack --all admits baseline drift and advances all acknowledged sections', () => {
+    const id = seed('Install', 'in_sync');
+    const sid = symbolId('typescript', 'src/a.ts::login', 'function');
+    upsertSymbol(db, { id: sid, name: 'login', kind: 'function' });
+    createMapping(db, { symbol_id: sid, doc_id: id, rel_type: 'describes', confidence: 1 });
+    writeBaseline(db, tmpDir);
+    upsertDocSection(db, { id, file: 'docs/guide.md', anchor: 'Install', doc_type: 'standalone', content_hash: 'changed' });
+    expect(docrelayAck(db, { all: true }, tmpDir).acknowledged).toHaveLength(1);
+    expect(compareWithBaseline(db, tmpDir).status).toBe('clean');
+  });
+
+  it('leaves a missing baseline untouched and reports invalid baselines', () => {
+    const id = seed('Install');
+    expect(docrelayAck(db, { docId: id }, tmpDir).acknowledged).toHaveLength(1);
+    expect(fs.existsSync(path.join(tmpDir, BASELINE_RELATIVE_PATH))).toBe(false);
+    seed('Broken');
+    fs.mkdirSync(path.join(tmpDir, '.docrelay'), { recursive: true });
+    fs.writeFileSync(path.join(tmpDir, BASELINE_RELATIVE_PATH), '{bad');
+    expect(() => docrelayAck(db, { docId: 'Broken' }, tmpDir)).toThrow();
+  });
+
+  it('keeps other pending drift unaccepted when acknowledging one section', () => {
+    const first = seed('First');
+    db.prepare("UPDATE doc_sections SET status = 'in_sync' WHERE id = ?").run(first);
+    const second = seed('Second', 'in_sync', 'docs/second.md');
+    const sid = symbolId('typescript', 'src/a.ts::login', 'function');
+    upsertSymbol(db, { id: sid, name: 'login', kind: 'function' });
+    createMapping(db, { symbol_id: sid, doc_id: second, rel_type: 'describes', confidence: 1 });
+    writeBaseline(db, tmpDir);
+    db.prepare("UPDATE doc_sections SET status = 'stale' WHERE id = ?").run(first);
+    upsertDocSection(db, { id: second, file: 'docs/second.md', anchor: 'Second', doc_type: 'standalone', content_hash: 'edited' });
+    db.prepare("INSERT INTO changelog (symbol_id, change_type, sync_status) VALUES (?, 'created', 'pending')").run(sid);
+    expect(docrelayAck(db, { docId: first }, tmpDir).acknowledged).toHaveLength(1);
+    expect(compareWithBaseline(db, tmpDir).status).toBe('drift');
   });
 });

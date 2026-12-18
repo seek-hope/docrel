@@ -147,10 +147,25 @@ describe('index main() process wiring', () => {
     try {
       const idx = await importIndex();
       await expect(idx.main()).rejects.toThrow('process.exit(1)');
-      expect(errs.join('\n')).toContain('DOCRELAY_PROJECT_ROOT not set');
+      expect(errs.join('\n')).toContain('no .docrelay/config.yaml found in this directory or its parents');
     } finally {
       process.chdir(cwd);
       fs.rmSync(bare, { recursive: true, force: true });
+    }
+  });
+
+  it('starts from a nested directory using the nearest parent config', async () => {
+    delete process.env.DOCRELAY_PROJECT_ROOT;
+    const nested = path.join(tmpDir, 'sub', 'deep');
+    fs.mkdirSync(nested, { recursive: true });
+    const cwd = process.cwd();
+    process.chdir(nested);
+    try {
+      const idx = await importIndex();
+      await idx.main();
+      expect(errs.join('\n')).toContain('DocRelay MCP Server running on stdio');
+    } finally {
+      process.chdir(cwd);
     }
   });
 

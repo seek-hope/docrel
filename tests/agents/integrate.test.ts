@@ -38,6 +38,8 @@ describe('integrate', () => {
     const content = fs.readFileSync(claudePath, 'utf-8');
     expect(content).toContain('## DocRelay — Code-Documentation Sync');
     expect(content).toContain('doc-relay status');
+    expect(content).toContain('doc-relay check --strict --fresh');
+    expect(content).not.toContain('doc-relay check --strict      ');
 
     // .mcp.json should be created with docrelay entry
     const mcpPath = path.join(tmpDir, '.mcp.json');
@@ -190,6 +192,7 @@ describe('integrate', () => {
     const agents = fs.readFileSync(agentsPath, 'utf-8');
     expect(agents).toContain('## DocRelay — Code-Documentation Sync');
     expect(agents).toContain('doc-relay status');
+    expect(agents).toContain('doc-relay check --strict --fresh');
     expect(fs.existsSync(path.join(tmpDir, '.claude', 'CODEX.md'))).toBe(false);
 
     // Codex MCP servers live in .codex/config.toml as TOML, not .mcp.json.

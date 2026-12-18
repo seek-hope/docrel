@@ -18,6 +18,7 @@ export interface SymbolRow {
   location: string;
   signature: string;
   raw_signature: string;
+  body_hash?: string;
   metadata: string;
   created_at: string;
   updated_at: string;
@@ -31,6 +32,7 @@ export interface SymbolInput {
   location?: string;
   signature?: string;
   raw_signature?: string;
+  body_hash?: string;
   metadata?: Record<string, unknown>;
 }
 
@@ -58,8 +60,8 @@ export function upsertSymbol(db: Database.Database, input: SymbolInput): SymbolR
   // other callers of this function can't bump it with a byte-identical
   // re-write. Comparisons are NULL-safe: every column above defaults to ''.
   const row = cachedStmt(db, `
-    INSERT INTO symbols (id, name, kind, project, location, signature, raw_signature, metadata)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO symbols (id, name, kind, project, location, signature, raw_signature, body_hash, metadata)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT (id) DO UPDATE SET
       name = excluded.name,
       kind = excluded.kind,
@@ -67,7 +69,8 @@ export function upsertSymbol(db: Database.Database, input: SymbolInput): SymbolR
       location = excluded.location,
       signature = excluded.signature,
       raw_signature = excluded.raw_signature,
-      metadata = excluded.metadata,
+      body_hash = excluded.body_hash,
+      metadata = CASE WHEN excluded.metadata = '{}' THEN symbols.metadata ELSE excluded.metadata END,
       updated_at = CASE
         WHEN symbols.name = excluded.name
          AND symbols.kind = excluded.kind
@@ -75,7 +78,8 @@ export function upsertSymbol(db: Database.Database, input: SymbolInput): SymbolR
          AND symbols.location = excluded.location
          AND symbols.signature = excluded.signature
          AND symbols.raw_signature = excluded.raw_signature
-         AND symbols.metadata = excluded.metadata
+         AND symbols.body_hash = excluded.body_hash
+         AND symbols.metadata = CASE WHEN excluded.metadata = '{}' THEN symbols.metadata ELSE excluded.metadata END
         THEN symbols.updated_at
         ELSE datetime('now')
       END
@@ -88,6 +92,7 @@ export function upsertSymbol(db: Database.Database, input: SymbolInput): SymbolR
     input.location ?? '',
     input.signature ?? '',
     input.raw_signature ?? '',
+    input.body_hash ?? '',
     safeStringify(input.metadata ?? {}),
   ) as SymbolRow | undefined;
 
@@ -96,7 +101,17 @@ export function upsertSymbol(db: Database.Database, input: SymbolInput): SymbolR
 }
 
 export function getSymbol(db: Database.Database, id: string): SymbolRow | undefined {
-  return cachedStmt(db, 'SELECT * FROM symbols WHERE id = ?').get(id) as SymbolRow | undefined;
+  const seen = new Set<string>();
+  let current = id;
+  while (!seen.has(current)) {
+    seen.add(current);
+    const row = cachedStmt(db, 'SELECT * FROM symbols WHERE id = ?').get(current) as SymbolRow | undefined;
+    if (row) return row;
+    const alias = db.prepare('SELECT symbol_id FROM symbol_aliases WHERE old_id = ?').get(current) as { symbol_id: string } | undefined;
+    if (!alias) return undefined;
+    current = alias.symbol_id;
+  }
+  return undefined;
 }
 
 /** Symbols whose simple name matches exactly (cap defensively — name lookups
@@ -209,6 +224,15 @@ export function markSignatureChanged(
 
   recordSignatureChange(db, id, oldSig, newSig, { oldRaw: oldRawSig, newRaw: newRawSig });
   return true;
+}
+
+export function markImplementationChanged(db: Database.Database, id: string): boolean {
+  const affected = markDocsStaleForSymbol(db, id);
+  const syncStatus = affected.length > 0 ? 'pending' : 'applied';
+  db.prepare(
+    "INSERT INTO changelog (symbol_id, change_type, old_sig, new_sig, affected_docs, sync_status) VALUES (?, 'implementation_changed', '', '', ?, ?)",
+  ).run(id, safeStringify(affected), syncStatus);
+  return affected.length > 0;
 }
 
 /**

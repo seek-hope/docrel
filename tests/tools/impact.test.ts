@@ -5,7 +5,7 @@ import { runMigrations } from '../../src/db/schema.js';
 import { upsertSymbol } from '../../src/db/symbols.js';
 import { upsertDocSection } from '../../src/db/docs.js';
 import { createMapping } from '../../src/db/mappings.js';
-import { docrelayImpact, formatImpactMarkdown } from '../../src/tools/impact.js';
+import { docrelayImpact, formatImpactMarkdown, formatImpactCI } from '../../src/tools/impact.js';
 import { docrelayLink } from '../../src/tools/link.js';
 import { symbolId, docSectionId } from '../../src/utils/hash.js';
 import fs from 'node:fs';
@@ -212,5 +212,18 @@ describe('formatImpactMarkdown', () => {
     const md = formatImpactMarkdown(report);
     expect(md).toContain('### Errors (1)');
     expect(md).toContain('Permission denied');
+  });
+
+  it('formats affected docs and errors as GitHub CI annotations', () => {
+    const report = {
+      changedFiles: ['src/a.ts'],
+      affectedSymbols: [],
+      affectedDocs: [{ id: 'd1', file: 'docs/a,b.md', anchor: 'auth', doc_type: 'standalone' as const, status: 'stale', relationship: 'describes' }],
+      errors: [{ file: 'bad.ts', message: 'Permission denied' }],
+    };
+    const ci = formatImpactCI(report);
+    expect(ci).toContain('::warning file=docs/a%2Cb.md::');
+    expect(ci).toContain('::error file=bad.ts::Permission denied');
+    expect(formatImpactCI({ changedFiles: [], affectedSymbols: [], affectedDocs: [], errors: [] })).toBe('');
   });
 });

@@ -14,9 +14,23 @@ import type { ScanReport } from './discovery/scanner.js';
 import { shouldFallbackToBuiltin, assessScanCollapse } from './sync/scan-fallback.js';
 import { scanDocs } from './discovery/doc-scanner.js';
 import { autoLink, ingestDocSections } from './discovery/auto-linker.js';
-import { pruneVanishedDocSections } from './db/docs.js';
+import { pruneVanishedDocSections, ignoredDocTypes } from './db/docs.js';
 import { listSymbols } from './db/symbols.js';
-import { exportMappingsJson } from './db/mappings.js';
+import { docSectionId } from './utils/hash.js';
+import { exportMappingsJson, createMapping, type MappingRow } from './db/mappings.js';
+import { restoreBaselineDecisions, readBaseline, readCompleteObservation } from './sync/baseline.js';
+
+export function findProjectRoot(start = process.cwd()): string {
+  const explicit = process.env.DOCRELAY_PROJECT_ROOT;
+  if (explicit) return path.resolve(explicit);
+  let current = path.resolve(start);
+  while (true) {
+    if (fs.existsSync(path.join(current, '.docrelay', 'config.yaml'))) return current;
+    const parent = path.dirname(current);
+    if (parent === current) return path.resolve(start);
+    current = parent;
+  }
+}
 
 /** Safe error message: handles null, undefined, string, and non-Error throws.
  *  Sanitizes absolute filesystem paths to prevent information disclosure. */
@@ -67,7 +81,12 @@ export async function scanWithFallback(
   cfgRoot: string,
   fullScan = true,
 ): Promise<ScanReport> {
+  restoreBaselineDecisions(cfgDb, cfgRoot);
   const report = await scanProject(extractor, cfgDb, cfgConfig, cfgRoot, fullScan);
+  if (extractor.name !== 'builtin' && report.complete === false) {
+    console.warn('DocRelay: codegraph extraction was incomplete, fell back to builtin extractor');
+    return scanProject(new BuiltinExtractor(), cfgDb, cfgConfig, cfgRoot, fullScan);
+  }
   if (shouldFallbackToBuiltin(report.totalSymbols, extractor.name, cfgConfig.code_dirs, cfgRoot)) {
     console.warn('DocRelay: codegraph returned 0 symbols, fell back to builtin extractor');
     return scanProject(new BuiltinExtractor(), cfgDb, cfgConfig, cfgRoot, fullScan);
@@ -101,6 +120,10 @@ export interface DocsPipelineReport {
     newMappings: number;
     failedFiles: string[];
     skippedMissing: string[];
+    complete: boolean;
+    /** Section IDs observed in a complete documentation scan. Internal input
+     *  to fresh baseline verification; omitted from public scan output. */
+    observedIds?: string[];
     /** Ghost sections deleted this run: standalone rows whose anchors no
      *  longer appear in a successfully parsed doc file (renamed/deleted
      *  headings). See pruneVanishedDocSections. */
@@ -139,8 +162,8 @@ export function refreshMappingsExportIfPresent(cfgDb: Database.Database, cfgRoot
  * Documentation half of a scan: parse doc dirs, ingest sections, and
  * auto-link symbol↔doc mappings. Shared by `init` (full run) and `scan`
  * (delta-filtered on --incremental) so both entry points produce identical
- * database state — previously init scanned symbols only and docs were never
- * ingested until the first explicit `scan`.
+ * database state. Explicit confirmed/rejected decisions from the accepted
+ * baseline are restored before full-scan linking, including renamed inline documents.
  *
  * Delta contract (incremental runs):
  *   - docs whose mtime predates prevScanAt (minus a 1s filesystem-granularity
@@ -157,11 +180,18 @@ export async function runDocsPipeline(
   prevScanAt: number | undefined,
   scannedIds: string[],
 ): Promise<DocsPipelineReport> {
-  const { sections, report: docReport } = await scanDocs(config.doc_dirs, projectRoot);
-
+  restoreBaselineDecisions(db, projectRoot);
+  db.prepare("INSERT INTO metadata (key, value) VALUES ('ignored_doc_types', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+    .run(Object.entries(config.strategies).filter(([, strategy]) => strategy === 'ignore').map(([type]) => type).sort().join(','));
+  const { sections, report: docReport } = await scanDocs(config.doc_dirs, projectRoot, {
+    generated: config.generated_docs,
+    architecture: config.architecture_docs,
+  });
+  const ignoredTypes = ignoredDocTypes(db);
+  const activeSections = sections.filter((section) => !ignoredTypes.has(section.doc_type ?? 'standalone'));
   const changedSections = prevScanAt === undefined
-    ? sections
-    : sections.filter((section) => {
+    ? activeSections
+    : activeSections.filter((section) => {
         try {
           const mtime = fs.statSync(path.join(projectRoot, section.file)).mtimeMs;
           return mtime + 1000 > prevScanAt;
@@ -195,7 +225,7 @@ export async function runDocsPipeline(
     return normalizedDocDirs.some((d) => nf === d || nf.startsWith(d + path.sep));
   };
   const knownDocFiles = db.prepare(
-    "SELECT DISTINCT file FROM doc_sections WHERE doc_type = 'standalone'",
+    "SELECT DISTINCT file FROM doc_sections WHERE doc_type != 'inline'",
   ).all() as Array<{ file: string }>;
   for (const { file } of knownDocFiles) {
     if (parsedAnchors.has(file) || !isUnderDocDir(file)) continue;
@@ -212,6 +242,30 @@ export async function runDocsPipeline(
   const prunedDocSections = pruneVanishedDocSections(db, parsedAnchors);
 
   const allSymbols = listSymbols(db);
+  const baseline = readBaseline(projectRoot);
+  const observedSymbolIds = new Set(readCompleteObservation(db).symbolIds ?? []);
+  const observedStandaloneIds = new Set(activeSections.map((section) => docSectionId(section.file, section.anchor)));
+  const currentDocIds = new Set([...observedStandaloneIds, ...(readCompleteObservation(db).docIds ?? [])]);
+  const resolveAlias = (id: string): string => baseline?.aliases?.[id] ?? id;
+  const docAlias = (id: string): string => {
+    const previousDoc = baseline?.docs.find((row) => row.id === id);
+    const docKey = previousDoc?.doc_type === 'inline' ? `${previousDoc.file}#${previousDoc.anchor}` : id;
+    const alias = resolveAlias(docKey);
+    if (alias === docKey) return id;
+    const separator = alias.lastIndexOf('#');
+    return separator >= 0 ? docSectionId(alias.slice(0, separator), alias.slice(separator + 1)) : id;
+  };
+  const decisions = [...(baseline?.confirmed ?? []).map((row) => ({ ...row, status: 'confirmed' as const })),
+    ...(baseline?.rejected ?? []).map((row) => ({ ...row, status: 'rejected' as const }))];
+  if (prevScanAt === undefined && docReport.complete) {
+    for (const decision of decisions) {
+      const symbolId = resolveAlias(decision.symbol_id);
+      const docId = docAlias(decision.doc_id);
+      if (observedSymbolIds.has(symbolId) && currentDocIds.has(docId)) {
+        createMapping(db, { symbol_id: symbolId, doc_id: docId, rel_type: decision.rel_type as MappingRow['rel_type'], review_status: decision.status });
+      }
+    }
+  }
   const scannedIdSet = new Set(scannedIds);
   const changedSymbols = scannedIdSet.size === allSymbols.length
     ? allSymbols
@@ -224,14 +278,24 @@ export async function runDocsPipeline(
     linkCounters.lowConfidence += r.lowConfidence;
     linkCounters.pruned += r.pruned;
   };
-  if (changedSymbols.length > 0 && sections.length > 0) {
-    mergeLinkResult(autoLink(db, changedSymbols, sections));
+  const protectedMappings = new Set([...(baseline?.confirmed ?? []), ...(baseline?.rejected ?? [])]
+    .map((row) => `${row.symbol_id}\0${row.doc_id}\0${row.rel_type}`));
+  const reviewDecisions = new Map([...(baseline?.confirmed ?? []).map((row) => [`${row.symbol_id}\0${row.doc_id}\0${row.rel_type}`, 'confirmed'] as const), ...(baseline?.rejected ?? []).map((row) => [`${row.symbol_id}\0${row.doc_id}\0${row.rel_type}`, 'rejected'] as const)]);
+  if (changedSymbols.length > 0 && activeSections.length > 0) {
+    mergeLinkResult(autoLink(db, changedSymbols, activeSections, 0.5, protectedMappings, reviewDecisions));
   }
+  restoreBaselineDecisions(db, projectRoot);
   if (changedSections.length > 0 && allSymbols.length > 0) {
-    mergeLinkResult(autoLink(db, allSymbols, changedSections));
+    mergeLinkResult(autoLink(db, allSymbols, changedSections, 0.5, protectedMappings, reviewDecisions));
   }
+  restoreBaselineDecisions(db, projectRoot);
 
   refreshMappingsExportIfPresent(db, projectRoot);
+
+  if (prevScanAt === undefined && docReport.complete) {
+    db.prepare("INSERT INTO metadata (key, value) VALUES ('last_complete_standalone_doc_ids', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value")
+      .run(JSON.stringify(activeSections.map((section) => docSectionId(section.file, section.anchor)).filter(Boolean)));
+  }
 
   return {
     docs: {
@@ -241,6 +305,10 @@ export async function runDocsPipeline(
       newMappings: ingestResult.newMappings,
       failedFiles: docReport.failedFiles,
       skippedMissing: docReport.skippedMissing,
+      complete: docReport.complete,
+      ...(prevScanAt === undefined ? {
+        observedIds: activeSections.map((section) => docSectionId(section.file, section.anchor)).filter(Boolean),
+      } : {}),
       prunedDocSections,
     },
     autoLink: linkCounters,

@@ -10,11 +10,17 @@ export interface ExtractedSymbol {
   /** Leading documentation comment (or first-statement docstring) attached to the
    *  symbol, e.g. a JSDoc block for TS/JS. Used to build `inline` doc_sections. */
   docstring?: string;
+  /** Normalized executable body used for conservative rename/move matching. */
+  body?: string;
   language: string;
 }
 
 export interface SymbolExtractor {
   readonly name: string;
+  /** False when the latest extract call was truncated or could not read every
+   *  source file. Undefined is treated as legacy/unknown; complete scans only
+   *  accept true or undefined after their own truncation checks. */
+  readonly lastExtractionComplete?: boolean;
   /** Discover all symbols in the given directory.
    *  @param since — Unix timestamp (ms). When set, skip files with mtime <= since. */
   extract(dir: string, projectRoot: string, since?: number): Promise<ExtractedSymbol[]>;

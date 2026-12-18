@@ -124,7 +124,7 @@ describe('startWatch', () => {
       }, { timeout: 8000, interval: 100 });
 
       const mapping = db.prepare('SELECT review_status AS rs FROM mappings WHERE symbol_id = ?').get(sym.id) as { rs: string };
-      expect(mapping.rs).toBe('auto');
+      expect(mapping.rs).toBe('confirmed');
       expect(getWatchStatus().eventsProcessed).toBeGreaterThanOrEqual(1);
     } finally {
       stop();

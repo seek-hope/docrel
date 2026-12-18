@@ -17,7 +17,7 @@ const sdkMock = vi.hoisted(() => ({
   connectImpl: { current: (_transport: unknown): Promise<void> => Promise.resolve() },
   lastClient: null as { close: ReturnType<typeof vi.fn> } | null,
   lastTransportOpts: null as Record<string, unknown> | null,
-  lastTransport: null as { stderr: import('node:stream').PassThrough } | null,
+  lastTransport: null as { stderr: import('node:stream').PassThrough; close: ReturnType<typeof vi.fn> } | null,
 }));
 
 vi.mock('@modelcontextprotocol/sdk/client/index.js', () => ({
@@ -34,6 +34,7 @@ vi.mock('@modelcontextprotocol/sdk/client/stdio.js', async () => {
   return {
     StdioClientTransport: class {
       stderr = new PassThrough();
+      close = vi.fn().mockResolvedValue(undefined);
       constructor(opts: unknown) {
         sdkMock.lastTransportOpts = opts as Record<string, unknown>;
         sdkMock.lastTransport = this;
@@ -68,6 +69,7 @@ interface Poke {
   connectGeneration: number;
   _preflightResult: string | null | undefined;
   serverStderrTail: string[];
+  transports: Set<unknown>;
 }
 const poke = (cg: CodegraphClient): Poke => cg as unknown as Poke;
 
@@ -419,6 +421,17 @@ describe('doConnect SDK flow', () => {
     expect(sdkMock.lastClient!.close).toHaveBeenCalled();
   }, 15_000);
 
+  it('closes every transport even when a client close rejects', async () => {
+    const cg = new CodegraphClient('codegraph');
+    await cg.connect();
+    sdkMock.lastClient!.close.mockRejectedValue(new Error('already dead'));
+    await expect(cg.close()).resolves.toBeUndefined();
+    expect(poke(cg).client).toBeNull();
+    expect(poke(cg).transports.size).toBe(0);
+    sdkMock.lastTransport!.close.mockRejectedValue(new Error('transport already closed'));
+    await expect(cg.close()).resolves.toBeUndefined();
+  });
+
   it('discards the new client when a newer generation started mid-connect', async () => {
     sdkMock.connectImpl.current = () => new Promise<void>((resolve) => setTimeout(resolve, 100));
     const cg = new CodegraphClient('codegraph');
@@ -452,6 +465,16 @@ describe('isAvailable', () => {
     poke(cg)._preflightResult = null;
     poke(cg).client = fakeMcp(() => ok);
     await expect(cg.isAvailable()).resolves.toBe(true);
+  });
+
+  it('closes a partially connected client and transport after connect failure', async () => {
+    sdkMock.connectImpl.current = () => Promise.reject(new Error('handshake failed'));
+    const cg = new CodegraphClient('codegraph');
+    poke(cg)._preflightResult = null;
+    await expect(cg.isAvailable()).resolves.toBe(false);
+    expect(sdkMock.lastClient!.close).toHaveBeenCalled();
+    expect(sdkMock.lastTransport!.close).toHaveBeenCalled();
+    expect(poke(cg).transports.size).toBe(0);
   });
 
   it('closes and discards the client when connect fails', async () => {

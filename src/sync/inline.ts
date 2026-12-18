@@ -93,11 +93,17 @@ export function updateInlineDoc(input: InlineSyncInput, projectRoot: string): bo
       return false;
     }
 
+    let replacementDocstring = input.newDocstring;
     let result: string | null = null;
     switch (style) {
-      case 'python':
-        result = replacePythonDocstring(content, input.symbolName, input.oldDocstring, input.newDocstring);
+      case 'python': {
+        const replacement = replacePythonDocstring(content, input.symbolName, input.oldDocstring, input.newDocstring);
+        if (replacement) {
+          result = replacement.content;
+          replacementDocstring = replacement.replacement;
+        }
         break;
+      }
       case 'go':
         result = replaceGoDocComment(content, input.symbolName, input.oldDocstring, input.newDocstring);
         break;
@@ -116,7 +122,7 @@ export function updateInlineDoc(input: InlineSyncInput, projectRoot: string): bo
     // the JSDoc branch below; this branch falls through to the atomic write.
 
     // Post-replacement sanity: verify new docstring appears exactly once
-    if (countOccurrences(content, input.newDocstring) !== 1) {
+    if (countOccurrences(content, replacementDocstring) !== 1) {
       console.warn('DocRelay: updateInlineDoc post-validation failed — new docstring count != 1');
       return false;
     }
@@ -390,8 +396,7 @@ function extractPythonDocstring(content: string, symbolName: string): DocstringR
       i += 3;
       const closeIdx = content.indexOf(triple, i);
       if (closeIdx < 0) return null;
-      // Return the entire triple-quoted string including delimiters AND its position
-      return { text: content.slice(docStart, closeIdx + 3), startIndex: docStart };
+      return { text: content.slice(i - 3, closeIdx + 3), startIndex: docStart };
     }
 
     // First non-blank non-comment line is not a triple-quoted string
@@ -536,7 +541,7 @@ function replacePythonDocstring(
   symbolName: string,
   oldDocstring: string,
   newDocstring: string,
-): string | null {
+): { content: string; replacement: string } | null {
   // Extract to find exact bounds of the existing docstring and its position.
   // Using the position from extraction avoids the risk of content.indexOf()
   // matching an identical docstring belonging to a different symbol.
@@ -561,8 +566,11 @@ function replacePythonDocstring(
   // normalizeDocLines matches but the original strings differ in length
   // (e.g. CRLF vs LF), using oldDocstring.length would leave trailing
   // characters from the original docstring in the file.
-  return content.slice(0, existing.startIndex) + newDocstring +
-    content.slice(existing.startIndex + existing.text.length);
+    const docLineStart = content.lastIndexOf('\n', existing.startIndex) + 1;
+    const indentation = content.slice(docLineStart, existing.startIndex).match(/^[\t ]*/)?.[0] ?? '';
+    const indented = newDocstring.split('\n').map((line) => indentation + line).join('\n');
+  return { content: content.slice(0, docLineStart) + indented +
+    content.slice(existing.startIndex + existing.text.length), replacement: indented };
 }
 
 /**
@@ -669,7 +677,7 @@ export function extractDocstring(file: string, symbolName: string, projectRoot: 
     if (content[ei] === '\n') jsdocLineCount++;
   }
   if (jsdocLineCount > MAX_JSDOC_LINES) return null;
-  const lines = content.split('\n');
+  const lines = content.includes('/**') ? stripLineCommentsOutsideJsdoc(content).split('\n') : content.split('\n');
 
   const symRegex = escapedSymRegex(symbolName);
   // Multi-line class method definitions (`login(\n  user: string\n)`) match
@@ -710,10 +718,20 @@ export function extractDocstring(file: string, symbolName: string, projectRoot: 
 
   if (symbolLine < 0) return null;
 
-  // Walk backwards to find the preceding comment block (JSDoc or multi-line)
+  // Walk backwards to find the preceding comment block. Plain line comments
+  // attached to variables remain supported, but never mix them into a JSDoc
+  // block: regeneration would otherwise rewrite them as `*` lines.
+  let symbolCommentStyle: 'jsdoc' | 'line' | undefined;
+  if (symbolLine > 0) {
+    const adjacent = lines[symbolLine - 1].trim();
+    if (adjacent.endsWith('*/')) symbolCommentStyle = 'jsdoc';
+    else if (adjacent.startsWith('//')) symbolCommentStyle = 'line';
+  }
   const commentLines: string[] = [];
   for (let i = symbolLine - 1; i >= 0; i--) {
     const trimmed = lines[i].trim();
+    if (trimmed.startsWith('//') && lines[i].trimStart().startsWith('///')) return null;
+    if (symbolCommentStyle !== 'line' && trimmed.startsWith('//')) break;
     if (trimmed.startsWith('*') || trimmed.startsWith('/*') || trimmed.startsWith('//')) {
       commentLines.unshift(lines[i]);
     } else if (commentLines.length > 0) {
@@ -1013,14 +1031,46 @@ export function stripStringLiterals(content: string): string {
   return out.join('');
 }
 
+/** Remove standalone line comments outside JSDoc while preserving byte offsets
+ *  and every JSDoc character. A blank line between JSDoc and the declaration
+ *  means there is no attached documentation; independent comments stay intact. */
+function stripLineCommentsOutsideJsdoc(content: string): string {
+  const output: string[] = [];
+  let jsdoc = false;
+  let quote = '';
+  let escaped = false;
+  for (let i = 0; i < content.length; i++) {
+    const ch = content[i];
+    const next = content[i + 1];
+    if (jsdoc) {
+      output.push(ch);
+      if (ch === '*' && next === '/') { output.push(next); i++; jsdoc = false; }
+      continue;
+    }
+    if (quote) {
+      output.push(ch);
+      if (escaped) { escaped = false; continue; }
+      if (ch === '\\') { escaped = true; continue; }
+      if (ch === quote) quote = '';
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') { output.push(ch); quote = ch; continue; }
+    if (ch === '/' && next === '*' && content[i + 2] === '*') {
+      output.push('/**'); i += 2; jsdoc = true; continue;
+    }
+    if (ch === '/' && next === '/') {
+      while (i < content.length && content[i] !== '\n') i++;
+      if (i < content.length) output.push('\n');
+      continue;
+    }
+    output.push(ch);
+  }
+  return output.join('');
+}
+
 /**
- * Multi-line wrapper for stripCommentsAndStrings. The per-line stripper
- * stops at the first `//` comment (by design — its contract requires
- * pre-split input), so calling it on whole-file content silently drops
- * everything after the first line comment. Files whose header is a line
- * comment (this repo's convention) produced an EMPTY stripped form, and
- * every inline sync then failed with "signature missing from source".
- * Split-strip-rejoin preserves line structure and the per-line semantics.
+ * Multi-line wrapper for stripCommentsAndStrings. Split-strip-rejoin preserves
+ * line structure and the per-line semantics for files with header comments.
  */
 export function stripCommentsAndStringsMultiline(content: string): string {
   return content.split('\n').map(stripCommentsAndStrings).join('\n');
@@ -1119,6 +1169,36 @@ export function stripCommentsAndStrings(line: string): string {
   return out.join('');
 }
 
+export function generateLanguageDocstring(
+  file: string,
+  oldDocstring: string,
+  newSignature: string,
+  indentation = '',
+): string {
+  const generated = /\.pyi?$/i.test(file)
+    ? generatePythonDocstring(oldDocstring, newSignature)
+    : generateLineDocstring(file, oldDocstring, newSignature);
+  return generated.split('\n').map((line) => indentation + line).join('\n');
+}
+
+function generateLineDocstring(file: string, oldDocstring: string, newSignature: string): string {
+  const marker = /\.rs$/i.test(file) ? '///' : '//';
+  const narrative = oldDocstring.split('\n').map((line) => line.trim().replace(/^\/\/\/?\s?/, '').trim())
+    .filter((line) => line && !line.startsWith('@param') && !line.startsWith('@returns'));
+  const params = extractParams(newSignature);
+  return [
+    ...narrative.map((line) => `${marker} ${line}`),
+    ...params.map((param) => `${marker} @param ${param.name} — ${param.type}`),
+  ].join('\n');
+}
+
+function generatePythonDocstring(oldDocstring: string, newSignature: string): string {
+  const quote = oldDocstring.trimStart().startsWith("'''") ? "'''" : '"""';
+  const narrative = oldDocstring.trim().replace(/^(?:[rubfRUBF]{0,2})?(?:"""|''')/, '').replace(/(?:"""|''')$/, '')
+    .split('\n').map((line) => line.trim()).filter((line) => line && !line.startsWith(':param') && !line.startsWith(':type') && !line.startsWith(':return'));
+  return [quote, ...narrative, ...extractParams(newSignature).map((param) => `:param ${param.name}: ${param.type}`), quote].join('\n');
+}
+
 export function generateUpdatedDocstring(
   symbolName: string,
   kind: string,
@@ -1142,6 +1222,7 @@ export function generateUpdatedDocstring(
   const lines: string[] = [];
   let inParamBlock = false;
   let inReturnsBlock = false;
+  const narrative: string[] = [];
   // Hand-written @param/@returns descriptions harvested from the old
   // docstring — reused when regenerating so user docs survive auto-update.
   const oldParamDescs = new Map<string, string>();
@@ -1197,7 +1278,17 @@ export function generateUpdatedDocstring(
           continue;
         }
         if (/^\*\s*@\w+/.test(trimmed)) { inParamBlock = false; inReturnsBlock = false; continue; }
-        if (inParamBlock || inReturnsBlock) continue;
+        if (trimmed === '*' || trimmed === '') {
+          inParamBlock = false;
+          inReturnsBlock = false;
+          lines.push(line);
+          continue;
+        }
+        if (inParamBlock || inReturnsBlock) {
+          if (/^\s*\*\s{2,}\S/.test(line)) continue;
+          narrative.push(trimmed.startsWith('*') ? line : ` * ${trimmed}`);
+          continue;
+        }
         // Keep user-written narrative lines (including blank * lines between sections)
         if (trimmed.startsWith('*') || trimmed === '') {
           lines.push(line);
@@ -1235,6 +1326,7 @@ export function generateUpdatedDocstring(
       lines.push(` * @returns {${returnType}}${oldReturnsDesc ? ' ' + oldReturnsDesc : ''}`);
     }
   }
+  lines.push(...narrative);
   lines.push(' */');
   return lines.join('\n');
 }

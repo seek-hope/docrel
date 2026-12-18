@@ -9,7 +9,37 @@
 
 **Treat documentation like a database.** DocRelay applies relational database concepts — foreign keys, CASCADE updates, CHECK constraints — to keep code and documentation in sync automatically. No manual annotations required.
 
-When you refactor code, DocRelay tells your AI agent (or you) exactly which documentation sections need updating, and can even apply the changes automatically.
+When you refactor code, DocRelay identifies which documentation sections need updating for your AI agent (or you), and can apply mechanical changes automatically.
+
+## What "in sync" means
+
+DocRelay distinguishes three kinds of work:
+
+- **Mechanical updates** — inline docstrings and documented signatures can be
+  rewritten directly; generated docs re-run their generator.
+- **Review** — implementation changes, edited prose, new strong mappings, and
+  ambiguous refactor candidates enter a review queue. A human or agent must
+  confirm that the prose still describes the behavior.
+- **Durable verification** — `.docrelay/baseline.json` is a committed snapshot
+  of the last accepted code, docs, and strong mappings. `check --fresh`
+  reconstructs current state before comparing, so CI gets the same verdict
+  without a local database or changelog history.
+
+```bash
+doc-relay scan
+doc-relay review                    # inspect automatic mappings
+doc-relay check --accept            # accept the reviewed initial state
+# Commit .docrelay/config.yaml and .docrelay/baseline.json.
+
+# Daily loop after code changes:
+doc-relay check --strict --fresh
+doc-relay sync --all-stale
+doc-relay ack --doc docs/api.md#login  # after reviewing unchanged prose
+```
+
+The baseline records evidence, not semantic proof. Unlinked documentation and
+weak fuzzy matches are visible in `status` and `review`; they are not silently
+counted as monitored.
 
 ## How It Works
 
@@ -28,13 +58,13 @@ When you refactor code, DocRelay tells your AI agent (or you) exactly which docu
 
 | Database Concept | DocRelay Equivalent |
 |-----------------|-------------------|
-| Primary Key | Stable Symbol ID — `SHA256(lang:fqn:kind)` stays constant across renames |
+| Primary Key | Location-based Symbol ID — `SHA256(lang:fqn:kind)`; conservative rename/move migration preserves links and adds an old-ID alias |
 | Foreign Key | Symbol ↔ Doc Section mapping (JOIN table) |
-| ON UPDATE CASCADE | Code change → auto-update linked docs (configurable per doc type) |
-| CHECK constraint | Git hooks prevent commits with stale documentation |
+| ON UPDATE CASCADE | Signature or implementation change → linked docs update or require review (configurable per doc type) |
+| CHECK constraint | Git hooks scan the current worktree and compare it with the committed accepted baseline |
 | WAL Log | Full changelog tracking every symbol mutation |
 
-DocRelay uses [Codegraph](https://github.com/colbymchenry/codegraph) to track symbols across renames and file moves — documentation links survive refactoring.
+DocRelay uses [Codegraph](https://github.com/colbymchenry/codegraph) to enumerate symbols and follows unique rename/move evidence itself — same-body renames at one location, same-signature moves, and unique implementation fingerprints. Ambiguous candidates stay separate for review.
 
 ## Quick Start
 
@@ -68,19 +98,22 @@ doc-relay status
 | Command | Description |
 |---------|-------------|
 | `doc-relay init` | One-step setup: config, database, git hooks, codebase scan |
-| `doc-relay status` | Health dashboard — symbol count, doc sync %, stale docs |
-| `doc-relay check` | List stale documentation. `--strict` exits code 1 for CI |
+| `doc-relay status` | Total/strong-link coverage, monitored docs, local sync, durable verification |
+| `doc-relay check` | Compare docs against the accepted baseline; `--fresh` scans first, `--strict` gates CI |
+| `doc-relay check --accept` | Accept a clean, reviewed working tree into `.docrelay/baseline.json` |
 | `doc-relay impact <files...>` | Show which docs are affected by changed files |
 | `doc-relay sync --symbol <id>` | CASCADE-update docs linked to a symbol (accepts a bare name) |
-| `doc-relay ack --doc <id>` / `--all` | Acknowledge stale-but-accurate doc sections (accepts `file#anchor`) |
-| `doc-relay confirm` / `doc-relay reject` | Approve or reject pending sync suggestions (supports `--all`, `--pattern`) |
+| `doc-relay ack --doc <id>` / `--all` | Acknowledge reviewed accurate sections (accepts `file#anchor`) |
+| `doc-relay ack --removed <id>` | Accept a removed section and relationships absent from the complete observation |
+| `doc-relay confirm` | Approve pending mappings (supports `--all`) |
+| `doc-relay reject` | Reject pending mappings (supports `--all`, `--pattern`) |
 | `doc-relay link create --symbol <id> --doc <id>` | Create a manual mapping |
 | `doc-relay diff <symbol_id>` | View change history for a symbol |
 | `doc-relay history` | Audit trail of confirm/reject decisions (`--limit`, `--symbol`, `--format`) |
 | `doc-relay scan` | Scan codebase and discover symbols (`--incremental`, `--dry-run`) |
 | `doc-relay review` | Review queue for stale/pending documentation |
 | `doc-relay watch` | Watch the codebase and re-scan on change (`--daemon` for background) |
-| `doc-relay health` | 13-point health check (config, DB, hooks, codegraph, freshness) |
+| `doc-relay health` | 14-point health check (config, DB, hooks, codegraph, freshness) |
 | `doc-relay export-mappings` | Export `.docrelay/mappings.json` for CodeGraph integration |
 | `doc-relay install-hooks` | Install pre-commit, post-commit, pre-push, prepare-commit-msg hooks |
 | `doc-relay annotate-commit` | Append the DocRelay summary to a commit message (prepare-commit-msg hook) |
@@ -125,7 +158,7 @@ code_dirs:
   - src
 strategies:
   inline: auto_update       # Docstrings in source — rewrite directly
-  standalone: auto_update   # Markdown docs — generate diff, agent reviews
+  standalone: auto_update   # Markdown docs — exact signature replacement; prose needs review
   generated: auto_update    # TypeDoc/OpenAPI — re-run generator
   architecture: mark_stale  # Architecture docs — flag for review only
 ```
@@ -150,7 +183,7 @@ Agent calls: docrelay_sync("auth:login")
   ├─ docs/api.md section ✅ rewritten with new signature
   └─ docs/architecture/security.md ⚠️ marked stale
 
-Pre-commit hook: docrelay_check --strict
+Pre-commit hook: docrelay_check --strict --fresh
 → security.md is stale → User decides to review
 
 Commit auto-annotated:
@@ -161,9 +194,9 @@ Commit auto-annotated:
 
 | Hook | Action |
 |------|--------|
-| **pre-commit** | `doc-relay check --strict` — blocks commit with stale documentation |
-| **post-commit** | `doc-relay scan --incremental` + `doc-relay impact` — re-scan, then surface docs affected by the commit |
-| **pre-push** | `doc-relay check --strict` — blocks push with stale documentation |
+| **pre-commit** | `doc-relay check --strict --fresh` — scan the worktree and block unreviewed drift |
+| **post-commit** | `doc-relay scan --incremental` + `doc-relay impact` — refresh observations and surface affected docs |
+| **pre-push** | `doc-relay check --strict --fresh` — repeat the durable verification before pushing |
 
 ## Architecture
 
@@ -224,7 +257,7 @@ src/
 | Symbol Backend | Codegraph MCP Server (`colbymchenry/codegraph`) |
 | CLI | `commander` |
 | Git | native hooks (shell scripts in `.git/hooks`) |
-| Tests | `vitest` (1,100+ tests, 95%+ statement coverage, enforced thresholds) |
+| Tests | `vitest` (1,405 tests, 95%+ statement coverage, enforced thresholds) |
 
 ## Codegraph Integration
 
@@ -232,7 +265,7 @@ DocRelay uses [Codegraph](https://github.com/colbymchenry/codegraph) as its symb
 
 - **Auto-discovery**: Scans codegraph index to populate the `symbols` table
 - **Change tracking**: Detects signature changes via codegraph's symbol identity
-- **Impact analysis**: Uses `codegraph_analyze_impact` to find affected docs
+- **Impact analysis**: Resolves changed files to symbols in the local SQLite index, then follows reviewed symbol↔document mappings; it does not require a CodeGraph impact RPC
 - **`doc_refs` field**: A [lightweight PR](https://github.com/colbymchenry/codegraph/pull/6) adds `doc_refs` to CodeGraph's impact response — reads `.docrelay/mappings.json` if present
 
 ```bash
@@ -240,7 +273,7 @@ DocRelay uses [Codegraph](https://github.com/colbymchenry/codegraph) as its symb
 doc-relay export-mappings
 # → writes .docrelay/mappings.json
 
-# Now codegraph_analyze_impact responses include:
+# Now codegraph_analyze_impact responses from that CodeGraph integration can include:
 # "doc_refs": [{"doc_file": "docs/api.md", "symbol_name": "login", ...}]
 ```
 
@@ -255,15 +288,15 @@ doc-relay export-mappings
 
 ## FAQ
 
-**Do I need to annotate my code?** No. DocRelay is zero-annotation. Codegraph discovers symbols, DocRelay parses docs for code references, and mappings are built automatically.
+**Do I need to annotate my code?** No. Codegraph discovers symbols and DocRelay parses docs for code references, building mappings automatically without code annotations.
 
-**What languages are supported?** DocRelay itself is language-agnostic. The codegraph backend supports 37+ languages (TypeScript, Python, Rust, Go, Java, C/C++, etc.).
+**What languages are supported?** Symbol discovery uses Codegraph when available (37+ languages). The builtin extractor supports TypeScript/JavaScript, Python, Go, and Rust; inline doc collection supports JSDoc, Python docstrings, Go doc comments, and Rust `///` comments. Mechanical rewrites are conservative and language-specific.
 
-**What if I don't use an AI agent?** DocRelay works standalone. The CLI gives you full visibility into doc health. Git hooks enforce consistency without any agent.
+**What if I don't use an AI agent?** DocRelay works standalone. The CLI exposes mapping and monitored-document coverage. Git hooks run the same fresh baseline verification without an agent; prose still requires human review.
 
 **Can I customize sync behavior?** Yes. Each doc type (inline, standalone, generated, architecture) has its own strategy in `.docrelay/config.yaml` — choose between `auto_update`, `mark_stale`, `prompt`, or `ignore`.
 
-**Is this ready for production?** DocRelay is beta-quality (v0.3.x). The DB layer, MCP server, CLI, git hooks, and watch mode are covered by an extensive automated test suite (1,100+ tests, >95% statement coverage) and run in CI on Node 22/24. Areas still maturing: performance at very large scale and broader language ecosystem testing.
+**Is this ready for production?** DocRelay is beta-quality (v0.3.x). The DB layer, MCP server, CLI, git hooks, and watch mode are covered by an extensive automated test suite (1,405 tests, >95% statement coverage) and run in CI on Node 22/24. Areas still maturing: performance at very large scale and broader language ecosystem testing.
 
 ## Contributing
 

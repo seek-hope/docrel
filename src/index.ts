@@ -15,13 +15,13 @@ import { CodegraphExtractor } from './extractors/codegraph.js';
 import { BuiltinExtractor } from './extractors/builtin.js';
 import type { SymbolExtractor } from './extractors/interface.js';
 import { docrelayStatus } from './tools/status.js';
-import { docrelayCheck } from './tools/check.js';
+import { docrelayCheck, filterCheckReport } from './tools/check.js';
 import { docrelayImpact } from './tools/impact.js';
 import { syncSymbol, syncAllStale } from './sync/engine.js';
 import { docrelayLink } from './tools/link.js';
 import { docrelayDiff } from './tools/diff.js';
 import { readLastScanAt } from './discovery/scanner.js';
-import { runDocsPipeline, scanWithFallback } from './cli-support.js';
+import { runDocsPipeline, scanWithFallback, findProjectRoot } from './cli-support.js';
 import type { DocsPipelineReport } from './cli-support.js';
 import { DOCRELAY_DEBUG, logInternalError } from './utils/error-log.js';
 import { detectAgent } from './agents/detector.js';
@@ -46,14 +46,13 @@ export interface DocrelayServerDeps {
 
 /** Initialize config, database, and the best available symbol extractor. */
 async function initDeps(): Promise<DocrelayServerDeps> {
-const projectRoot = process.env.DOCRELAY_PROJECT_ROOT ?? process.cwd();
+const projectRoot = findProjectRoot();
 
-// When DOCRELAY_PROJECT_ROOT is not set, verify .docrelay/config.yaml exists in CWD.
-// If it does not, the MCP server will initialize against the wrong directory
-// (silently creating a DB in a random location).
+// Without an explicit root, findProjectRoot walks up to the nearest config.
+// Refuse to initialize an unrelated directory when no config can be found.
 if (!process.env.DOCRELAY_PROJECT_ROOT) {
   if (!fs.existsSync(path.join(projectRoot, '.docrelay', 'config.yaml'))) {
-    console.error('DocRelay: DOCRELAY_PROJECT_ROOT not set and .docrelay/config.yaml not found in CWD.');
+    console.error('DocRelay: no .docrelay/config.yaml found in this directory or its parents.');
     console.error('Set DOCRELAY_PROJECT_ROOT or run from the project root directory.');
     process.exit(1);
   }
@@ -114,14 +113,34 @@ server.tool(
 // ── docrelay_check ───────────────────────────────────────────────
 server.tool(
   'docrelay_check',
-  'Check for stale documentation. Use strict=true to fail on any stale docs.',
+  'Verify documentation against the durable accepted baseline. fresh=true scans first; accept=true accepts a clean reviewed tree.',
   {
     strict: z.boolean().optional().default(false),
     file: z.string().optional().describe('Check only a specific file'),
+    fresh: z.boolean().optional().default(false).describe('Scan current code and documentation before verifying'),
+    accept: z.boolean().optional().default(false).describe('Accept a clean, reviewed working tree as the durable baseline'),
   },
-  async ({ strict, file }) => {
+  async ({ file, fresh, accept }) => {
     try {
-      const report = docrelayCheck(db);
+      let observedIds: Set<string> | undefined;
+      let observedDocIds: Set<string> | undefined;
+      if (fresh || accept) {
+        const report = await scanWithFallback(extractor, db, config, projectRoot, true);
+        const pipeline = await runDocsPipeline(db, config, projectRoot, undefined, report.scannedIds);
+        if (report.failedDirs.length > 0 || pipeline.docs.failedFiles.length > 0 || !pipeline.docs.complete || !report.complete || !report.observedIds) {
+          return {
+            content: [{ type: 'text' as const, text: JSON.stringify({
+              passed: false, staleDocs: [], verification: 'failed', baselineRequired: true,
+              summary: 'Fresh verification could not complete because code or documentation scanning failed.',
+              error: 'Fresh scan incomplete — fix extractor/read failures and retry.',
+            }, null, 2) }],
+            isError: true,
+          };
+        }
+        observedIds = new Set(report.observedIds);
+        observedDocIds = new Set([...(pipeline.docs.observedIds ?? []), ...(report.observedInlineDocIds ?? [])]);
+      }
+      const report = docrelayCheck(db, { projectRoot, verify: true, accept, observedIds, observedDocIds });
       if (file) {
         // Propagate error context into filtered responses so MCP clients
         // can detect that the check failed, even when file-filtering would
@@ -139,24 +158,9 @@ server.tool(
             }],
           };
         }
-        const filtered = report.staleDocs.filter((d) => d.file === file);
-        // Recompute passed from filtered results — matching CLI logic at
-        // cli.ts:201. Do not use report.passed which reflects the unfiltered
-        // result and may be false even when the requested file is clean.
-        const filteredPassed = !strict || filtered.length === 0;
-        const filteredFiles = [...new Set(filtered.map((d: { file: string }) => d.file))];
-        const filteredSummary = filtered.length === 0
-          ? 'All documentation in sync.'
-          : `${filtered.length} stale doc(s) in ${filteredFiles.join(', ')}`;
+        const filtered = filterCheckReport(report, file);
         return {
-          content: [{
-            type: 'text' as const,
-            text: JSON.stringify({
-              passed: filteredPassed,
-              staleDocs: filtered,
-              summary: filteredSummary,
-            }, null, 2),
-          }],
+          content: [{ type: 'text' as const, text: JSON.stringify(filtered, null, 2) }],
         };
       }
       return {
@@ -235,7 +239,7 @@ server.tool(
   },
   async ({ action, symbol_id, doc_id, rel_type, review_status }) => {
     try {
-      const result = docrelayLink(db, { action, symbol_id, doc_id, rel_type, review_status: review_status ?? 'auto' });
+      const result = docrelayLink(db, { action, symbol_id, doc_id, rel_type, review_status: review_status ?? 'auto' }, projectRoot);
       return {
         content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }],
       };
@@ -257,7 +261,7 @@ server.tool(
   async ({ symbol_id, doc_id, rel_type }) => {
     try {
       const { docrelayConfirm } = await import('./tools/link.js');
-      const result = docrelayConfirm(db, symbol_id, doc_id, rel_type, 'mcp');
+      const result = docrelayConfirm(db, symbol_id, doc_id, rel_type, 'mcp', projectRoot);
       return {
         content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }],
       };
@@ -273,12 +277,13 @@ server.tool(
   'Acknowledge stale doc sections as accurate after review — sets status back to in_sync. Use when a section was staled by a linked symbol change but its content does not need edits.',
   {
     doc_id: z.string().min(1).optional().describe('Doc section ID, file#anchor, or unique bare anchor to acknowledge'),
+    removed_id: z.string().min(1).optional().describe('Accept removal of a doc section and its reviewed code relationships'),
     all: z.boolean().optional().describe('Acknowledge ALL stale doc sections'),
   },
-  async ({ doc_id, all }) => {
+  async ({ doc_id, removed_id, all }) => {
     try {
       const { docrelayAck } = await import('./tools/ack.js');
-      const report = docrelayAck(db, { docId: doc_id, all });
+      const report = docrelayAck(db, { docId: doc_id, removedId: removed_id, all }, projectRoot);
       return {
         content: [{ type: 'text' as const, text: JSON.stringify(report, null, 2) }],
       };
@@ -300,7 +305,7 @@ server.tool(
   async ({ symbol_id, doc_id, rel_type }) => {
     try {
       const { docrelayReject } = await import('./tools/link.js');
-      const result = docrelayReject(db, symbol_id, doc_id, rel_type, 'mcp');
+      const result = docrelayReject(db, symbol_id, doc_id, rel_type, 'mcp', projectRoot);
       return {
         content: [{ type: 'text' as const, text: JSON.stringify(result, null, 2) }],
       };
@@ -583,7 +588,7 @@ server.tool(
   async () => {
     try {
       const { docrelayHealth } = await import('./tools/health.js');
-      const report = await docrelayHealth(db, projectRoot, () => extractor.isAvailable(), DOCRELAY_VERSION);
+      const report = await docrelayHealth(db, projectRoot, () => codegraph.isAvailable(), DOCRELAY_VERSION);
       return {
         content: [{ type: 'text' as const, text: JSON.stringify(report, null, 2) }],
         isError: !report.healthy,

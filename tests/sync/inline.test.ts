@@ -1,8 +1,22 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
-import { updateInlineDoc, extractDocstring, generateUpdatedDocstring } from '../../src/sync/inline.js';
+import { updateInlineDoc, extractDocstring, generateUpdatedDocstring, generateLanguageDocstring } from '../../src/sync/inline.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+
+describe('language-specific documentation generation', () => {
+  it('preserves narrative and generates native indentation for Python, Go, and Rust', () => {
+    const python = generateLanguageDocstring('src/a.py', "'''\nAuthenticates.\n:param user: old\n'''", 'def login(user: str, extra: int = 1) -> bool:', '    ');
+    expect(python).toBe("    '''\n    Authenticates.\n    :param user: str\n    :param extra: int = 1\n    '''");
+    expect(generateLanguageDocstring('src/a.go', '// Login verifies a user.\n// @param user string — any', 'func Login(user string, extra int) bool {'))
+      .toBe('// Login verifies a user.\n// @param user string — any\n// @param extra int — any');
+    expect(generateLanguageDocstring('src/a.rs', '/// Runs.\n/// @returns no', 'fn run(value: i32) -> i32 {'))
+      .toBe('/// Runs.\n/// @param value — i32');
+    expect(generateLanguageDocstring('src/a.py', '"""Docs."""', 'def broken(')).toBe('"""\nDocs.\n"""');
+    expect(generateLanguageDocstring('src/a.go', '// @returns old\n// @param old — stale', 'func Empty() {')).toBe('');
+    expect(generateLanguageDocstring('src/a.rs', '/// @param old — stale\n/// @returns old', 'fn empty() {')).toBe('');
+  });
+});
 
 describe('updateInlineDoc', () => {
   let tmpDir: string;
@@ -27,6 +41,42 @@ describe('updateInlineDoc', () => {
       newDocstring: '',
     }, tmpDir);
     expect(result).toBe(false);
+  });
+
+  it('preserves post-tag narrative and adjacent line comments during JSDoc regeneration', () => {
+    const old = '/**\n * Authenticates a user.\n * @param user - the user id\n * Notes after param must survive.\n */';
+    const updated = generateUpdatedDocstring('login', 'function', old, 'export function login(user: string, extra: number): boolean {');
+    expect(updated).toContain('Notes after param must survive.');
+    expect(updated).toContain('@param extra');
+    expect(updated).not.toContain('// helper note');
+  });
+
+  it('preserves comment-like text inside literals and JSDoc during extraction', () => {
+    const original = 'const url = `https://example.test/${"quoted"}`;\n/** Uses "quotes" and // prose.\n * @param user - user id\n */\nexport function login(user: string): boolean { return true; }\n';
+    fs.writeFileSync(testFile, original);
+    expect(extractDocstring('test.ts', 'login', tmpDir)).toBe('/** Uses "quotes" and // prose.\n * @param user - user id\n */');
+  });
+
+  it('preserves block comments beside independent line comments during extraction', () => {
+    const original = '/* license */\n// helper\n/** Authenticates. */\n// after\nexport function login(user: string): boolean { return true; }\n';
+    fs.writeFileSync(testFile, original);
+    expect(extractDocstring('test.ts', 'login', tmpDir)).toBe('/** Authenticates. */');
+  });
+
+  it('does not absorb independent line comments into an adjacent JSDoc', () => {
+    const original = '// helper note before\n/**\n * Authenticates.\n * @param user - the user id\n */\n// helper note after\nexport function login(user: string): boolean { return true; }\n';
+    fs.writeFileSync(testFile, original);
+    const old = extractDocstring('test.ts', 'login', tmpDir);
+    expect(old).not.toContain('helper note');
+    const updated = generateUpdatedDocstring('login', 'function', old!, 'export function login(user: string, extra: number): boolean {');
+    expect(updateInlineDoc({
+      file: testFile, symbolName: 'login', oldSignature: 'export function login(user: string): boolean {',
+      newSignature: 'export function login(user: string, extra: number): boolean {', oldDocstring: old!, newDocstring: updated,
+    }, tmpDir)).toBe(true);
+    const result = fs.readFileSync(testFile, 'utf8');
+    expect(result).toContain('// helper note before\n/**');
+    expect(result).toContain('// helper note after\nexport function login');
+    expect(result).not.toContain('* // helper');
   });
 
   it('updates the file when docstring is replaced', () => {
@@ -621,7 +671,7 @@ describe('updateInlineDoc guard paths', () => {
       '    """Old."""',
       '    pass',
       '',
-      '"""New."""',
+      '    """New."""',
       '',
     ].join('\n');
     fs.writeFileSync(pyFile, original, 'utf-8');

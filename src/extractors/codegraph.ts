@@ -17,11 +17,12 @@ import path from 'node:path';
 import Database from 'better-sqlite3';
 import type { SymbolExtractor, ExtractedSymbol } from './interface.js';
 import { captureSignature, extractLeadingDocstring } from './builtin.js';
+import { inspectSymbolBody } from './body.js';
 import type { CodegraphClient } from '../codegraph/client.js';
 
 const CODEGRAPH_KIND_MAP: Record<string, ExtractedSymbol['kind']> = {
   function: 'function',
-  method: 'method',
+  method: 'function',
   func: 'function',
   class: 'class',
   struct: 'class',
@@ -52,7 +53,12 @@ function detectLanguage(file: string): string {
   return LANG_MAP[ext] ?? ext;
 }
 
-function mapKind(kind: string): ExtractedSymbol['kind'] {
+export function normalizeCodegraphKind(kind: string, firstLine?: string): ExtractedSymbol['kind'] {
+  if (firstLine && /^(?:export\s+)?(?:const|let)\s+/.test(firstLine) &&
+      /^(?:function|method|func|variable|const|constant|let)$/i.test(kind)) {
+    const cap = captureSignature([firstLine], 0, 10_000);
+    return cap.complete && /=\s*(?:async\s*)?(?:\(|function)/.test(cap.rawSignature) && cap.rawSignature.trimEnd().endsWith('=>') ? 'function' : 'variable';
+  }
   const mapped = CODEGRAPH_KIND_MAP[kind.toLowerCase()];
   if (!mapped) {
     console.warn(`DocRelay: CodegraphExtractor received unknown symbol kind '${kind}' — defaulting to 'function'. Codegraph may have added new symbol types.`);
@@ -61,12 +67,9 @@ function mapKind(kind: string): ExtractedSymbol['kind'] {
   return mapped;
 }
 
-/**
- * Index node kinds that are not DocRelay symbols (file structure, imports,
- *  class properties). Filtered in SQL so they never reach the scanner.
-
- */
-const NON_SYMBOL_KINDS = "'import','file','property'";
+/** Enumerate the symbol kinds DocRelay can verify. Fields, properties, and
+ *  file/import structure never become independently monitored symbols. */
+const SYMBOL_KINDS = Object.keys(CODEGRAPH_KIND_MAP).map((kind) => `'${kind}'`).join(',');
 
 interface IndexNodeRow {
   kind: string;
@@ -75,6 +78,9 @@ interface IndexNodeRow {
   language: string;
   start_line: number;
   signature: string | null;
+  qualified_name?: string;
+  start_column?: number;
+  end_line?: number;
 }
 
 /** Same defensive caps as the builtin extractor's file reader. */
@@ -89,10 +95,14 @@ let warnedMissingIndex = false;
 
 /** Normalize a configured code dir to an index file_path prefix ('src/').
  *  Returns null for "the whole repository" ('.', '', './'). */
+function nodeColumns(cg: Database.Database): Set<string> {
+  return new Set((cg.prepare('PRAGMA table_info(nodes)').all() as Array<{ name: string }>).map((column) => column.name));
+}
+
 function dirPrefix(dir: string): string | null {
-  const trimmed = dir.trim().replace(/\\/g, '/').replace(/\/+$/, '');
-  if (trimmed === '' || trimmed === '.') return null;
-  return trimmed + '/';
+  const normalized = path.posix.normalize(dir.trim().replace(/\\/g, '/')).replace(/^\.\//, '').replace(/\/+$/, '');
+  if (normalized === '' || normalized === '.') return null;
+  return normalized + '/';
 }
 
 /**
@@ -116,7 +126,16 @@ function readIndexNodes(projectRoot: string, dir: string): IndexNodeRow[] {
   }
   try {
     const prefix = dirPrefix(dir);
-    const select = `SELECT kind, name, file_path, language, start_line, signature FROM nodes WHERE kind NOT IN (${NON_SYMBOL_KINDS})`;
+    let columns: Set<string>;
+    try {
+      columns = nodeColumns(cg);
+    } catch (err) {
+      throw new Error(`codegraph index at ${INDEX_DB_REL} has an unrecognized schema (no nodes table?) — run \`codegraph sync\` to rebuild it, or remove .codegraph/ to use the builtin extractor`, { cause: err });
+    }
+    const qualified = columns.has('qualified_name') ? ', qualified_name' : '';
+    const startColumn = columns.has('start_column') ? ', start_column' : '';
+    const endLine = columns.has('end_line') ? ', end_line' : '';
+    const select = `SELECT kind, name, file_path, language, start_line, signature${qualified}${startColumn}${endLine} FROM nodes WHERE kind IN (${SYMBOL_KINDS})`;
     const order = ' ORDER BY file_path, start_line';
     let rows: IndexNodeRow[];
     try {
@@ -159,6 +178,7 @@ function readSourceLines(absPath: string): string[] | undefined {
 
 export class CodegraphExtractor implements SymbolExtractor {
   readonly name = 'codegraph';
+  lastExtractionComplete = true;
 
   /**
    * @param client Used for availability checks; the same client serves
@@ -168,12 +188,14 @@ export class CodegraphExtractor implements SymbolExtractor {
   constructor(private client: CodegraphClient) {}
 
   async extract(dir: string, projectRoot: string, _since?: number): Promise<ExtractedSymbol[]> {
+    this.lastExtractionComplete = false;
+    let complete = true;
     // The codegraph index does not track per-file mtimes usable for
     // incremental filtering here; the scanner's incremental mode is a
     // builtin-extractor concern. Index reads are one SQL query, so a full
     // re-read is cheap.
     const rows = readIndexNodes(projectRoot, dir);
-    if (rows.length === 0) return [];
+    if (rows.length === 0) { this.lastExtractionComplete = true; return []; }
 
     const byFile = new Map<string, IndexNodeRow[]>();
     for (const row of rows) {
@@ -186,6 +208,7 @@ export class CodegraphExtractor implements SymbolExtractor {
     for (const [file, nodes] of byFile) {
       const lines = readSourceLines(path.join(projectRoot, file));
       if (!lines) {
+        complete = false;
         // The index references a file that is gone or unreadable — the index
         // is stale for this file. Skipping its nodes lets gc collect them
         // once the index is refreshed (or the deletion confirmed).
@@ -193,16 +216,28 @@ export class CodegraphExtractor implements SymbolExtractor {
         continue;
       }
       for (const node of nodes) {
+      if (node.kind === 'method') continue;
+      if (/^(?:variable|constant|const|let|function)$/i.test(node.kind) && node.qualified_name?.includes('::')) continue;
         const language = node.language?.trim() || detectLanguage(file);
         let signature: string;
         let rawSignature: string | undefined;
         let docstring: string | undefined;
+        let body = '';
+        let kind = normalizeCodegraphKind(node.kind, lines[node.start_line - 1]);
         if (Number.isInteger(node.start_line) && node.start_line >= 1 && node.start_line <= lines.length) {
-          const cap = captureSignature(lines, node.start_line - 1);
+          const cap = captureSignature(lines, node.start_line - 1, 10_000);
+          kind = cap.complete
+            ? normalizeCodegraphKind(node.kind, cap.rawSignature)
+            : normalizeCodegraphKind(node.kind, lines[node.start_line - 1]);
+          if (!cap.complete) complete = false;
           signature = cap.signature;
           rawSignature = cap.rawSignature;
           docstring = extractLeadingDocstring(lines, node.start_line - 1, language);
+          const capture = inspectSymbolBody(lines, node.start_line - 1);
+          if (!capture.complete) complete = false;
+          body = capture.body ?? '';
         } else {
+          complete = false;
           // Stale index row (file shrank since indexing). Keep the symbol
           // alive with the index's own signature fragment rather than
           // dropping it into gc's two-pass deletion path.
@@ -210,16 +245,18 @@ export class CodegraphExtractor implements SymbolExtractor {
         }
         out.push({
           name: node.name,
-          kind: mapKind(node.kind),
+          kind,
           file,
           line: node.start_line,
           signature,
           ...(rawSignature !== undefined ? { raw_signature: rawSignature } : {}),
           ...(docstring ? { docstring } : {}),
+          ...(body ? { body } : {}),
           language,
         });
       }
     }
+    this.lastExtractionComplete = complete;
     return out;
   }
 

@@ -7,8 +7,10 @@ import { getDb, closeAllDbs } from '../../src/db/connection.js';
 import { runMigrations } from '../../src/db/schema.js';
 import { upsertDocSection } from '../../src/db/docs.js';
 import { upsertSymbol } from '../../src/db/symbols.js';
-import { docrelayHealth } from '../../src/tools/health.js';
-import { docSectionId } from '../../src/utils/hash.js';
+import { docrelayHealth, formatHealthCI, formatHealthMarkdown } from '../../src/tools/health.js';
+import { docSectionId, symbolId } from '../../src/utils/hash.js';
+import { createMapping } from '../../src/db/mappings.js';
+import { writeBaseline, BASELINE_RELATIVE_PATH } from '../../src/sync/baseline.js';
 
 describe('health last_scan check', () => {
   let tmpDir: string;
@@ -295,5 +297,28 @@ describe('docrelayHealth extended diagnostics', () => {
     expect(c.status).toBe('degraded');
     expect(c.message).toContain('1 mapping(s)');
     expect(c.message).toContain('doc-relay gc');
+  });
+
+  it('reports clean, drifted, missing, and invalid durable baselines', async () => {
+    const baselineCheck = async () => (await docrelayHealth(db, tmpDir, () => Promise.resolve(true), '0.0.0-test')).checks.find((check) => check.name === 'baseline')!;
+    expect((await baselineCheck()).status).toBe('degraded');
+    const sid = symbolId('typescript', 'src/a.ts::login', 'function');
+    const did = docSectionId('docs/api.md', 'login');
+    upsertSymbol(db, { id: sid, name: 'login', kind: 'function', signature: 'old' });
+    upsertDocSection(db, { id: did, file: 'docs/api.md', anchor: 'login', doc_type: 'standalone' });
+    createMapping(db, { symbol_id: sid, doc_id: did, rel_type: 'describes', confidence: 1 });
+    writeBaseline(db, tmpDir);
+    expect((await baselineCheck()).status).toBe('ok');
+    db.prepare('UPDATE symbols SET signature = ? WHERE id = ?').run('new', sid);
+    expect((await baselineCheck()).status).toBe('degraded');
+    fs.writeFileSync(path.join(tmpDir, BASELINE_RELATIVE_PATH), '{broken');
+    const invalid = await baselineCheck();
+    expect(invalid.status).toBe('failed');
+    expect(invalid.message).toContain('Cannot read');
+    const ci = formatHealthCI(await docrelayHealth(db, tmpDir, () => Promise.resolve(true), '0.0.0-test'));
+    expect(ci).toContain('::error');
+    expect(ci).toContain('baseline');
+    expect(formatHealthMarkdown(await docrelayHealth(db, tmpDir, () => Promise.resolve(true), '0.0.0-test'))).toContain('DocRelay Health');
+    expect(formatHealthCI({ healthy: true, timestamp: '', version: '', checks: [], errors: [], summary: 'ok' })).toBe('');
   });
 });

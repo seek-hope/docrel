@@ -156,6 +156,22 @@ export function docrelayImpact(
   return { changedFiles, affectedSymbols, affectedDocs, errors };
 }
 
+export function formatImpactCI(report: ImpactReport): string {
+  const lines: string[] = [];
+  for (const doc of report.affectedDocs) {
+    const file = doc.file.replace(/,/g, '%2C').replace(/\r?\n/g, '%0A');
+    const anchor = doc.anchor ? `#${doc.anchor}` : '';
+    const message = `Affected documentation ${file}${anchor} (${doc.status})`.replace(/,/g, '%2C').replace(/\r?\n/g, '%0A');
+    lines.push(`::warning file=${file}::${message}`);
+  }
+  for (const error of report.errors) {
+    const file = (error.file || '.').replace(/,/g, '%2C').replace(/\r?\n/g, '%0A');
+    const message = error.message.replace(/,/g, '%2C').replace(/\r?\n/g, '%0A');
+    lines.push(`::error file=${file}::${message}`);
+  }
+  return lines.length > 0 ? lines.join('\n') + '\n' : '';
+}
+
 /**
  * Format an ImpactReport as human-readable markdown.
  */

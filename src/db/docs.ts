@@ -2,6 +2,15 @@ import type Database from 'better-sqlite3';
 import { cachedStmt } from './statements.js';
 import { docSectionId } from '../utils/hash.js';
 
+export function ignoredDocTypes(db: Database.Database): Set<string> {
+  const row = db.prepare("SELECT value FROM metadata WHERE key = 'ignored_doc_types'").get() as { value: string } | undefined;
+  return new Set(row?.value.split(',').filter(Boolean) ?? []);
+}
+
+export function isIgnoredDocType(db: Database.Database, type: string): boolean {
+  return ignoredDocTypes(db).has(type);
+}
+
 export interface DocSectionRow {
   id: string;
   file: string;
@@ -132,16 +141,18 @@ export function markDocsStaleForSymbol(db: Database.Database, symbolId: string):
   // facts: letting them stale docs cried wolf on every signature change
   // (a single common-word symbol could stale dozens of unrelated sections).
   const rows = cachedStmt(db,
-    `SELECT doc_id FROM mappings
-     WHERE symbol_id = ? AND review_status != 'rejected'
-       AND (review_status = 'confirmed' OR confidence >= 0.7)`
-  ).all(symbolId) as Array<{ doc_id: string }>;
+    `SELECT d.id, d.doc_type FROM mappings m
+     JOIN doc_sections d ON d.id = m.doc_id
+     WHERE m.symbol_id = ? AND m.review_status != 'rejected'
+       AND (m.review_status = 'confirmed' OR m.confidence >= 0.7)`
+  ).all(symbolId) as Array<{ id: string; doc_type: DocSectionRow['doc_type'] }>;
   if (rows.length === 0) return [];
-
+  const ignored = ignoredDocTypes(db);
   const stmt = cachedStmt(db, "UPDATE doc_sections SET status = 'stale', updated_at = datetime('now') WHERE id = ?");
   const affected: string[] = [];
-  for (const { doc_id } of rows) {
-    if (stmt.run(doc_id).changes > 0) affected.push(doc_id);
+  for (const { id, doc_type } of rows) {
+    if (ignored.has(doc_type)) continue;
+    if (stmt.run(id).changes > 0) affected.push(id);
   }
   return affected;
 }
@@ -212,8 +223,8 @@ export function markDocRelayedWithHash(db: Database.Database, id: string, newHas
  * may appear as keys — a file that failed to read/parse must keep its rows,
  * otherwise a transient parser failure would mass-delete sections. Only
  * doc_type 'standalone' rows are touched: 'inline' rows belong to code files
- * (never parsed by scanDocs) and 'generated' rows are managed by the
- * generated-doc updater.
+ * (never parsed by scanDocs). Generated and architecture rows follow the same
+ * successfully-parsed-file rule, so renamed headings cannot remain as ghosts.
  *
  * @param fileAnchors  map of doc file (project-relative) -> anchors parsed
  *                     from it in this scan (possibly an empty set).
@@ -224,8 +235,8 @@ export function pruneVanishedDocSections(
   fileAnchors: Map<string, Set<string>>,
 ): number {
   let pruned = 0;
-  const rowsForFile = db.prepare("SELECT id, anchor FROM doc_sections WHERE file = ? AND doc_type = 'standalone'");
-  const deleteById = db.prepare("DELETE FROM doc_sections WHERE id = ? AND doc_type = 'standalone'");
+  const rowsForFile = db.prepare("SELECT id, anchor FROM doc_sections WHERE file = ? AND doc_type != 'inline'");
+  const deleteById = db.prepare("DELETE FROM doc_sections WHERE id = ? AND doc_type != 'inline'");
   db.transaction(() => {
     for (const [file, anchors] of fileAnchors) {
       const keep = new Set<string>();

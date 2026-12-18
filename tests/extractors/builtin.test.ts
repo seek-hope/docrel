@@ -1,5 +1,5 @@
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
-import { BuiltinExtractor, extractLeadingDocstring } from '../../src/extractors/builtin.js';
+import { BuiltinExtractor, extractLeadingDocstring, captureSignature } from '../../src/extractors/builtin.js';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
@@ -110,6 +110,111 @@ describe('BuiltinExtractor filesystem guards', () => {
       fs.chmodSync(file, 0o644);
     }
   });
+
+  it('captures complete long signatures beyond the legacy ten-line window', async () => {
+    const lines = ['export function longSignature(', ...Array.from({ length: 12 }, (_, i) => `  p${i + 1}: number,`), ') {', '  return p1;', '}'];
+    const before = captureSignature(lines, 0, 10_000);
+    const changed = captureSignature(lines.join('\n').replace('p10: number,', 'p10: string,').split('\n'), 0, 10_000);
+    expect(before.complete).toBe(true);
+    expect(before.signature).not.toBe(changed.signature);
+    fs.writeFileSync(path.join(tmpDir, 'src', 'a.ts'), lines.join('\n'));
+    const symbols = await extractor.extract('src', tmpDir);
+    expect(symbols.some((symbol) => symbol.name === 'longSignature')).toBe(true);
+    expect(extractor.lastExtractionComplete).toBe(true);
+  });
+
+  it('fails closed for incomplete signatures and implementation bodies', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'src', 'incomplete.ts'), 'export function incomplete(\n');
+    await extractor.extract('src', tmpDir);
+    expect(extractor.lastExtractionComplete).toBe(false);
+    fs.writeFileSync(path.join(tmpDir, 'src', 'incomplete.ts'), 'export function incomplete(): void {\n  return;\n');
+    await extractor.extract('src', tmpDir);
+    expect(extractor.lastExtractionComplete).toBe(false);
+  });
+
+  it('captures expression-bodied arrow implementations', async () => {
+    const source = (value: number) => `export const run = (\n  value: number\n) => [\n  1,\n  ${value}\n];\n`;
+    fs.writeFileSync(path.join(tmpDir, 'src', 'a.ts'), source(2));
+    const before = await extractor.extract('src', tmpDir);
+    fs.writeFileSync(path.join(tmpDir, 'src', 'a.ts'), source(3));
+    const after = await extractor.extract('src', tmpDir);
+    expect(before[0].body).toBe('[1,2]');
+    expect(after[0].body).toBe('[1,3]');
+    expect(extractor.lastExtractionComplete).toBe(true);
+  });
+
+  it('keeps type signatures and nested default arrows intact', () => {
+    expect(captureSignature(['export type Handler = (value: string) => void;'], 0).signature).toBe('export type Handler = (value: string) => void;');
+    expect(captureSignature(['export const f = (x: number) => /* comment */ x + 1;'], 0).signature).toBe('export const f = (x: number) =>');
+    const nestedDefault = captureSignature(['function f(callback: () => void = () => {}): void {', '  callback();', '}'], 0);
+    expect(nestedDefault.signature).toContain('callback: () => void = () => {}');
+  });
+
+  it('ignores comment delimiters and literal parentheses in signatures', () => {
+    const source = ['export function f(', '  a = ");",', '  b: number,', '): void { return; }'];
+    const before = captureSignature(source, 0);
+    const after = captureSignature(source.join('\n').replace('b: number', 'b: string').split('\n'), 0);
+    expect(before.complete).toBe(true);
+    expect(before.signature).toContain('b: number');
+    expect(before.signature).not.toBe(after.signature);
+    const comments = captureSignature(['export function f(', '  a: number, // old', '): void {}'], 0);
+    const edited = captureSignature(['export function f(', '  a: number, // new', '): void {}'], 0);
+    expect(comments.signature).toBe(edited.signature);
+    expect(captureSignature(['export const A = "=>foo";'], 0).signature).toBe('export const A = "=>foo";');
+  });
+
+  it('ignores multiline declaration comments and quoted escape sequences', () => {
+    expect(captureSignature(['export function f(', '  /* start', '   * continuation */', String.raw`  a: string = "a\"b",`, '): void {}'], 0)).toMatchObject({ complete: true });
+    expect(captureSignature(['export function f(a: string): void { // unterminated comment'], 0).complete).toBe(true);
+    expect(captureSignature(['export function f(a: string): void { /* unterminated'], 0).complete).toBe(false);
+    expect(captureSignature(['def f(', '  value: str, # comment', '):'], 0).complete).toBe(true);
+  });
+
+  it('classifies typed exported arrow functions and skips duplicate variable candidates', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'src', 'typed.ts'), 'export const handler: Handler = (x: number) => x + 1;\n');
+    const symbols = await extractor.extract('src', tmpDir);
+    expect(symbols.filter((symbol) => symbol.name === 'handler')).toHaveLength(1);
+    expect(symbols.find((symbol) => symbol.name === 'handler')?.kind).toBe('function');
+  });
+
+  it('accepts regex literals in constant values and default parameters', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'src', 'regex.ts'), String.raw`export const re = /\(/g;
+export function matches(value: RegExp = /\(/): boolean { return value.test('('); }
+`);
+    await extractor.extract('src', tmpDir);
+    expect(extractor.lastExtractionComplete).toBe(true);
+  });
+
+  it('classifies unexported top-level arrows as functions without duplicate variable identities', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'src', 'local.ts'), 'const helper = (value: number): number => value + 1;\nlet count = 0;\n');
+    const symbols = await extractor.extract('src', tmpDir);
+    expect(symbols.filter((symbol) => symbol.name === 'helper')).toHaveLength(1);
+    expect(symbols.find((symbol) => symbol.name === 'helper')?.kind).toBe('function');
+    expect(symbols.find((symbol) => symbol.name === 'count')?.kind).toBe('variable');
+  });
+
+  it('captures all branches of multiline object unions', async () => {
+    const source = 'export type Result =\n  | { kind: "first"; value: string }\n  | { kind: "second"; count: number };\n';
+    fs.writeFileSync(path.join(tmpDir, 'src', 'a.ts'), source);
+    const before = await extractor.extract('src', tmpDir);
+    expect(before[0].signature).toContain('count: number');
+    expect(extractor.lastExtractionComplete).toBe(true);
+    fs.writeFileSync(path.join(tmpDir, 'src', 'a.ts'), source.replace('count: number', 'count: boolean'));
+    const after = await extractor.extract('src', tmpDir);
+    expect(after[0].signature).not.toBe(before[0].signature);
+  });
+
+  it('accepts exactly the file cap when every source file was observed', async () => {
+    for (let i = 0; i < 5000; i++) fs.writeFileSync(path.join(tmpDir, 'src', `f${i}.ts`), '');
+    expect(await extractor.extract('src', tmpDir)).toEqual([]);
+    expect(extractor.lastExtractionComplete).toBe(true);
+  }, 30_000);
+
+  it('marks extraction incomplete at the file cap', async () => {
+    for (let i = 0; i <= 5000; i++) fs.writeFileSync(path.join(tmpDir, 'src', `f${i}.ts`), '');
+    expect(await extractor.extract('src', tmpDir)).toEqual([]);
+    expect(extractor.lastExtractionComplete).toBe(false);
+  }, 30_000);
 });
 
 describe('BuiltinExtractor docstring extraction', () => {
@@ -162,6 +267,9 @@ describe('extractLeadingDocstring edge cases', () => {
   it('captures a single-line python docstring', () => {
     expect(extractLeadingDocstring(['def foo():', '    """One-liner."""', '    return 1'], 0, 'python'))
       .toBe('"""One-liner."""');
+    expect(extractLeadingDocstring(['def foo():'], 0, 'python')).toBeUndefined();
+    expect(extractLeadingDocstring(['def foo(', '  value: str'], 0, 'python')).toBeUndefined();
+    expect(extractLeadingDocstring(['def foo(): return 1'], 0, 'python')).toBeUndefined();
   });
 });
 

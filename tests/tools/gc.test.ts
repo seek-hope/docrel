@@ -12,7 +12,7 @@ import { symbolId, docSectionId } from '../../src/utils/hash.js';
 import type { ScanReport } from '../../src/discovery/scanner.js';
 
 function makeScanReport(scannedIds: string[]): ScanReport {
-  return { totalSymbols: scannedIds.length, newSymbols: 0, updatedSymbols: 0, failedDirs: [], scannedIds };
+  return { totalSymbols: scannedIds.length, newSymbols: 0, updatedSymbols: 0, failedDirs: [], complete: true, observedIds: scannedIds, scannedIds };
 }
 
 describe('docrelayGc', () => {
@@ -194,5 +194,11 @@ describe('docrelayGc scan-collapse guard', () => {
     const report = docrelayGc(db, makeScanReport([]));
     expect(report.refused).toBeUndefined();
     expect(report.symbolsMarkedStale).toBe(19);
+  });
+
+  it('refuses incomplete scans even with --force', () => {
+    const report = docrelayGc(db, { ...makeScanReport([]), complete: false, failedDirs: ['src'] }, false, { force: true });
+    expect(report.refused).toContain('complete, successful full scan');
+    expect(report.symbolsMarkedStale).toBe(0);
   });
 });

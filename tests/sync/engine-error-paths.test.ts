@@ -1,8 +1,8 @@
 /**
  * Error-path coverage for syncSymbol (engine.ts): dangling mappings, mark*
  * helper failures via a fault-injecting db proxy, standalone surgical-
- * replacement outcomes (dedup, genuine failures, hash accounting, mtime
- * checks), unknown doc_types, and the sanitized catastrophic handlers.
+ * replacement outcomes (dedup, genuine failures, review gating),
+ * unknown doc_types, and the sanitized catastrophic handlers.
  */
 import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import { getDb, closeAllDbs } from '../../src/db/connection.js';
@@ -11,8 +11,7 @@ import { upsertSymbol } from '../../src/db/symbols.js';
 import { upsertDocSection, getDocSection } from '../../src/db/docs.js';
 import { createMapping } from '../../src/db/mappings.js';
 import { syncSymbol } from '../../src/sync/engine.js';
-import { findSectionContent } from '../../src/sync/standalone.js';
-import { symbolId, docSectionId, contentHash } from '../../src/utils/hash.js';
+import { symbolId, docSectionId } from '../../src/utils/hash.js';
 import type { DocRelayConfig } from '../../src/utils/config.js';
 import type Database from 'better-sqlite3';
 import fs from 'node:fs';
@@ -165,7 +164,7 @@ describe('syncSymbol error paths', () => {
   it('reports when a synced inline doc cannot be marked as such', async () => {
     seedInlineHappy();
     const result = await syncSymbol(
-      proxyDb(db, "SET status = 'in_sync'"),
+      proxyDb(db, "SET content_hash = ?, status = 'in_sync'"),
       makeConfig({ inline: 'auto_update' }),
       sym,
       tmpDir,
@@ -231,62 +230,14 @@ describe('syncSymbol error paths', () => {
     expect(result.errors.some((e) => e.includes('Failed to mark standalone doc') && e.includes('as stale'))).toBe(true);
   });
 
-  /** Doc already shows the NEW signature (agent rewrote it); the changelog
-   *  old text is absent, so surgical replacement is skipped and only the
-   *  hash accounting / mtime-check paths run. */
-  function seedAgentRewritten(opts: { pinHash?: boolean } = {}) {
-    seedStandaloneHappy({
-      oldSigInDoc: 'login(user: string, pass: string): boolean',
-      changelogOld: 'login(old: number): void',
-      raw: 'login(old: number): void',
-    });
-    if (!opts.pinHash) return;
-    const section = findSectionContent('docs/api.md', 'auth', tmpDir)!;
-    db.prepare('UPDATE doc_sections SET content_hash = ? WHERE id = ?').run(
-      contentHash(section),
-      docSectionId('docs/api.md', 'auth'),
-    );
-  }
-
-  it('reports a race when the agent-rewritten hash accounting fails', async () => {
-    // content_hash left unpinned, so the recomputed section hash differs
-    // and markDocRelayedWithHash runs — which the proxy forces to fail.
-    seedAgentRewritten();
-    const result = await syncSymbol(
-      proxyDb(db, 'SET content_hash'),
-      makeConfig({ standalone: 'auto_update' }),
-      sym,
-      tmpDir,
-    );
-    expect(result.errors.some((e) => e.includes('race condition'))).toBe(true);
-  });
-
-  it('warns when the mtime check cannot stat the doc file', async () => {
-    seedAgentRewritten({ pinHash: true });
-    const realStat = fs.statSync;
-    vi.spyOn(fs, 'statSync').mockImplementation((p) => {
-      if (String(p).endsWith('api.md')) {
-        throw Object.assign(new Error('EACCES: permission denied'), { code: 'EACCES' });
-      }
-      return realStat(p);
-    });
-    const result = await syncSymbol(db, makeConfig({ standalone: 'auto_update' }), sym, tmpDir);
-    expect(console.warn).toHaveBeenCalledWith(expect.stringContaining('cannot stat'));
-    expect(result.docsChecked).toHaveLength(0);
-  });
-
-  it('reports when an agent-rewritten standalone doc cannot be marked synced', async () => {
-    seedAgentRewritten({ pinHash: true });
-    // Make the file mtime clearly newer than the doc's updated_at.
+  it('does not accept unrelated external prose through timestamp inference', async () => {
+    seedStandaloneHappy({ oldSigInDoc: 'Unrelated prose.', changelogOld: 'login(old: number): void', raw: 'login(old: number): void' });
     const future = new Date(Date.now() + 60_000);
     fs.utimesSync(path.join(tmpDir, 'docs', 'api.md'), future, future);
-    const result = await syncSymbol(
-      proxyDb(db, "SET status = 'in_sync'"),
-      makeConfig({ standalone: 'auto_update' }),
-      sym,
-      tmpDir,
-    );
-    expect(result.errors.some((e) => e.includes('Failed to mark standalone doc') && e.includes('as synced'))).toBe(true);
+    const result = await syncSymbol(db, makeConfig({ standalone: 'auto_update' }), sym, tmpDir);
+    expect(result.docsChecked).toHaveLength(0);
+    expect(result.warnings.some((warning) => warning.includes('could not locate documented signature text'))).toBe(true);
+    expect(getDocSection(db, docSectionId('docs/api.md', 'auth'))?.status).toBe('stale');
   });
 
   it('reports when a restructured standalone doc cannot be marked stale', async () => {

@@ -14,7 +14,7 @@ import { runMigrations } from '../../src/db/schema.js';
 import { upsertSymbol } from '../../src/db/symbols.js';
 import { upsertDocSection } from '../../src/db/docs.js';
 import { createMapping } from '../../src/db/mappings.js';
-import { syncSymbol } from '../../src/sync/engine.js';
+import { syncSymbol, syncAllStale } from '../../src/sync/engine.js';
 import { symbolId, docSectionId } from '../../src/utils/hash.js';
 import type { DocRelayConfig } from '../../src/utils/config.js';
 import type { CodegraphClient } from '../../src/codegraph/client.js';
@@ -111,6 +111,28 @@ describe('extractCurrentSignature — success branches (via inline sync)', () =>
     );
   });
 
+  it('does not mechanically rewrite interface declarations or duplicate their fields', async () => {
+    const content = '/** Authentication result. */\nexport interface LoginResult {\n  ok: boolean;\n  message: string;\n}\n';
+    fs.writeFileSync(path.join(tmpDir, 'src', 'auth.ts'), content);
+    const id = symbolId('typescript', 'src/auth.ts::LoginResult', 'interface');
+    upsertSymbol(db, { id, name: 'LoginResult', kind: 'interface', location: 'src/auth.ts:2', raw_signature: 'export interface LoginResult { ok: boolean; message: string; detail?: string; }' });
+    const docId = docSectionId('src/auth.ts', 'inline:LoginResult');
+    upsertDocSection(db, { id: docId, file: 'src/auth.ts', anchor: 'inline:LoginResult', doc_type: 'inline', status: 'stale' });
+    createMapping(db, { symbol_id: id, doc_id: docId, rel_type: 'describes', confidence: 1 });
+    const result = await syncSymbol(db, config, id, tmpDir);
+    expect(fs.readFileSync(path.join(tmpDir, 'src', 'auth.ts'), 'utf8')).toBe(content);
+    expect(result.docsUpdated).toEqual([]);
+    expect(result.warnings.some((warning) => warning.includes('require manual documentation review'))).toBe(true);
+  });
+
+  it('captures a multiline constant without duplicating its continuation', async () => {
+    const content = '/** Debug flag. */\nexport const DEBUG =\n  process.env.DEBUG === "1";\n';
+    const signature = 'export const DEBUG =\n  process.env.DEBUG === "1";';
+    const result = await runInlineCase(content, 'DEBUG', 2, signature);
+    expect(result.docsChecked).toContain('src/auth.ts');
+    expect(fs.readFileSync(path.join(tmpDir, 'src', 'auth.ts'), 'utf-8')).toBe(content);
+  });
+
   it('assembles a multi-line const-arrow signature', async () => {
     await runInlineCase(
       '/**\n * Docs.\n */\nexport const login = (\n  user: string,\n): boolean => {\n  return true;\n};\n',
@@ -175,6 +197,21 @@ describe('extractCurrentSignature — success branches (via inline sync)', () =>
       '/**\n * Docs.\n */\nexport function login(a: string = "x\\")", b: string = `p${q}r`): boolean {\n  return true;\n}\n',
       'login', 4, 'export function login(a: string, b: string): boolean {',
     );
+  });
+
+  it('never synchronizes a rejected mapping and clears ignored stale entries', async () => {
+    const id = symbolId('typescript', 'src/auth.ts::login', 'function');
+    upsertSymbol(db, { id, name: 'login', kind: 'function', location: 'src/auth.ts:4', raw_signature: 'export function login(user: string, pass: string): boolean {' });
+    fs.writeFileSync(path.join(tmpDir, 'src', 'auth.ts'), '/**\n * Docs.\n */\nexport function login(user: string): boolean {\n  return true;\n}\n');
+    const docId = docSectionId('src/auth.ts', 'inline:login');
+    upsertDocSection(db, { id: docId, file: 'src/auth.ts', anchor: 'inline:login', doc_type: 'inline', status: 'stale' });
+    createMapping(db, { symbol_id: id, doc_id: docId, rel_type: 'describes', review_status: 'rejected' });
+    expect((await syncSymbol(db, config, id, tmpDir)).docsUpdated).toEqual([]);
+    db.prepare('DELETE FROM mappings').run();
+    expect((await syncSymbol(db, config, id, tmpDir)).errors).toEqual([]);
+    db.prepare("INSERT INTO metadata (key, value) VALUES ('ignored_doc_types', 'inline')").run();
+    const ignored = await syncAllStale(db, {} as CodegraphClient, { ...config, strategies: { ...config.strategies, inline: 'ignore' } }, tmpDir);
+    expect(ignored).toEqual({ synced: [], totalStale: 0 });
   });
 
   it('skips a same-line block-comment decoy before the real method', async () => {

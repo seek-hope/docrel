@@ -10,6 +10,8 @@ import { symbolId, docSectionId } from '../../src/utils/hash.js';
 import { upsertSymbol } from '../../src/db/symbols.js';
 import { upsertDocSection } from '../../src/db/docs.js';
 
+import { writeBaseline, readBaseline } from '../../src/sync/baseline.js';
+
 describe('docrelayLink', () => {
   let tmpDir: string;
   let db: ReturnType<typeof getDb>;
@@ -124,6 +126,7 @@ describe('docrelayLink', () => {
   it('survives a failing diagnostic query during constraint handling', () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const proxy = {
+      transaction: (fn: () => void) => db.transaction(fn),
       prepare(sql: string) {
         if (sql.includes('INSERT INTO mappings')) {
           // createMapping reads the RETURNING row via .get(), so throw there.
@@ -141,9 +144,24 @@ describe('docrelayLink', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('diagnostic query during constraint handling failed'), 'db gone');
   });
 
+  it('returns a sanitized error when deleting a mapping fails', () => {
+    const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const proxy = {
+      prepare: (sql: string) => db.prepare(sql),
+      transaction: (fn: () => void) => db.transaction(fn),
+    } as unknown as Database.Database;
+    vi.spyOn(proxy, 'transaction').mockReturnValue({ immediate: () => { throw new Error('disk full'); } } as never);
+    const result = docrelayLink(proxy, {
+      action: 'delete', symbol_id: symId, doc_id: docId, rel_type: 'describes',
+    });
+    expect(result).toMatchObject({ action: 'error', message: 'Internal DB error.' });
+    expect(errSpy).toHaveBeenCalledWith(expect.stringContaining('docrelayLink delete failed'), 'disk full');
+  });
+
   it('returns Internal DB error for non-constraint failures', () => {
     const errSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
     const proxy = {
+      transaction: (fn: () => void) => db.transaction(fn),
       prepare(sql: string) {
         if (sql.includes('INSERT INTO mappings')) {
           // createMapping reads the RETURNING row via .get(), so throw there.
@@ -190,6 +208,23 @@ describe('docrelayConfirm / docrelayReject', () => {
     const rejected = docrelayReject(db, 'login', 'auth');
     expect(rejected.action).toBe('updated');
     expect(rejected.review_status).toBe('rejected');
+  });
+
+  it('retains another confirmed relationship when rejecting a mapping', async () => {
+    writeBaseline(db, tmpDir);
+    const { docrelayConfirm, docrelayReject } = await import('../../src/tools/link.js');
+    docrelayConfirm(db, symId, docId, 'describes', 'mcp', tmpDir);
+    const otherSymbol = symbolId('ts', 'src/other.ts::other', 'function');
+    const otherDoc = docSectionId('docs/other.md', 'other');
+    upsertSymbol(db, { id: otherSymbol, name: 'other', kind: 'function' });
+    upsertDocSection(db, { id: otherDoc, file: 'docs/other.md', anchor: 'other', doc_type: 'standalone' });
+    const { createMapping } = await import('../../src/db/mappings.js');
+    createMapping(db, { symbol_id: otherSymbol, doc_id: otherDoc, rel_type: 'describes' });
+    docrelayConfirm(db, otherSymbol, otherDoc, 'describes', 'mcp', tmpDir);
+    docrelayReject(db, symId, docId, 'describes', 'mcp', tmpDir);
+    const accepted = readBaseline(tmpDir)!;
+    expect(accepted.confirmed).toEqual([{ symbol_id: otherSymbol, doc_id: otherDoc, rel_type: 'describes' }]);
+    expect(accepted.rejected).toEqual([{ symbol_id: symId, doc_id: docId, rel_type: 'describes' }]);
   });
 
   it('surfaces the resolver error when a name is unknown', async () => {
@@ -241,6 +276,7 @@ describe('docrelayConfirm / docrelayReject', () => {
   it('still confirms when the history insert fails', async () => {
     const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
     const proxy = {
+      transaction: (fn: () => void) => db.transaction(fn),
       prepare(sql: string) {
         if (sql.includes('INSERT INTO review_history')) {
           return { run: () => { throw new Error('history table gone'); } };

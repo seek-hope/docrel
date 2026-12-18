@@ -11,6 +11,7 @@ import { assertDbOpen } from '../db/connection.js';
 import { SCHEMA_VERSION } from '../db/schema.js';
 import { parseLastScanAt } from '../discovery/scanner.js';
 import { loadConfig, validateConfig } from '../utils/config.js';
+import { compareWithBaseline, readCompleteObservation } from '../sync/baseline.js';
 import { resolveGitDir } from '../git/hooks.js';
 
 export interface HealthReport {
@@ -35,6 +36,28 @@ interface HealthCheckFn {
 }
 
 const CODEGRAPH_HEALTH_TIMEOUT_MS = 5000;
+
+export function formatHealthCI(report: HealthReport): string {
+  const lines: string[] = [];
+  for (const check of report.checks) {
+    if (check.status === 'ok') continue;
+    const level = check.status === 'failed' ? 'error' : 'warning';
+    const message = `${check.name}: ${check.message}`.replace(/,/g, '%2C').replace(/\r?\n/g, '%0A');
+    lines.push(`::${level} file=.::${message}`);
+  }
+  if (report.healthy && lines.length === 0) return '';
+  return lines.join('\n') + '\n';
+}
+
+export function formatHealthMarkdown(report: HealthReport): string {
+  const lines = [`## DocRelay Health — ${report.healthy ? '√ Healthy' : '× Unhealthy'}`, `_${report.summary}_`, ''];
+  for (const check of report.checks) {
+    const icon = check.status === 'ok' ? '√' : check.status === 'degraded' ? '!' : '×';
+    const latency = check.latencyMs !== undefined ? ` (${check.latencyMs}ms)` : '';
+    lines.push(`${icon} **${check.name}** — ${check.message}${latency}`);
+  }
+  return lines.join('\n');
+}
 
 export async function docrelayHealth(
   db: Database.Database,
@@ -248,6 +271,16 @@ export async function docrelayHealth(
     `).get() as { c: number }).c;
     if (orphans === 0) return { name: 'orphan_mappings', status: 'ok', message: 'No orphaned mappings' };
     return { name: 'orphan_mappings', status: 'degraded', message: `${orphans} mapping(s) reference missing symbols or docs — run doc-relay gc` };
+  });
+
+  // 12. Durable review baseline
+  await run('baseline', async () => {
+    const observation = readCompleteObservation(db);
+    const result = compareWithBaseline(db, projectRoot, new Set(), observation.symbolIds, observation.docIds);
+    if (result.status === 'clean') return { name: 'baseline', status: 'ok', message: `Accepted baseline present (${result.path})` };
+    if (result.status === 'drift') return { name: 'baseline', status: 'degraded', message: `${result.drift.length} unreviewed difference(s) against ${result.path} — run doc-relay check --fresh` };
+    if (result.status === 'missing') return { name: 'baseline', status: 'degraded', message: 'No accepted baseline — run doc-relay scan and doc-relay check --accept' };
+    return { name: 'baseline', status: 'failed', message: result.error ?? 'Invalid baseline — restore or recreate it with doc-relay check --accept' };
   });
 
   // Aggregate results and log failures

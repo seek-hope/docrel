@@ -118,10 +118,11 @@ describe('generated doc sync refresh content_hash', () => {
     expect(result.docsUpdated).toContain('docs/api.md');
     expect(result.errors).toHaveLength(0);
 
-    // content_hash must now match the actual regenerated file content.
+    // Hash the parsed section, exactly as a subsequent fresh scan will.
     const doc = getDocSection(db, docId)!;
-    expect(doc.content_hash).toBe(contentHash(fs.readFileSync(docPath, 'utf-8')));
-    expect(doc.content_hash).toBe(contentHash(newContent));
+    const { scanDocs } = await import('../../src/discovery/doc-scanner.js');
+    const parsed = await scanDocs(['docs/api.md'], tmpDir);
+    expect(doc.content_hash).toBe(contentHash(parsed.sections[0].content));
     expect(doc.content_hash).not.toBe(oldHash);
   });
 
@@ -233,6 +234,36 @@ describe('generated doc sync — post-regeneration read failures', () => {
     expect(result.docsUpdated).toContain('docs/api.md');
     expect(getDocSection(db, docId)!.status).toBe('in_sync');
     expect(getDocSection(db, docId)!.content_hash).toBe('h'); // unchanged
+  });
+
+  it('ignores sibling document types and preserves the hash when the target disappears', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'docs', 'api.md'), '# API\n\nGenerated.\n\n# Other\n\nOther section.\n');
+    const targetId = docSectionId('docs/api.md', 'API');
+    upsertDocSection(db, { id: targetId, file: 'docs/api.md', anchor: 'API', doc_type: 'generated', content_hash: 'old', status: 'stale' });
+    const ignoredId = docSectionId('docs/api.md', 'Other');
+    upsertDocSection(db, { id: ignoredId, file: 'docs/api.md', anchor: 'Other', doc_type: 'architecture', content_hash: 'keep' });
+    createMapping(db, { symbol_id: symId, doc_id: targetId, rel_type: 'generates' });
+    db.prepare("INSERT INTO metadata (key, value) VALUES ('ignored_doc_types', 'architecture')").run();
+    mockUpdateGeneratedDoc.mockReturnValue({ success: true, output: 'ok' });
+    const result = await syncSymbol(db, autoConfig, symId, tmpDir);
+    expect(result.docsUpdated).toContain('docs/api.md');
+    expect(result.updatedDocIds).toEqual([targetId]);
+    expect(getDocSection(db, ignoredId)?.content_hash).toBe('keep');
+    fs.writeFileSync(path.join(tmpDir, 'docs', 'api.md'), '# Different\n\nMissing target.\n');
+    db.prepare("UPDATE doc_sections SET status = 'stale' WHERE id = ?").run(targetId);
+    const missing = await syncSymbol(db, autoConfig, symId, tmpDir);
+    expect(missing.errors).toEqual([]);
+    expect(getDocSection(db, targetId)?.content_hash).not.toBe(contentHash('# Different\n\nMissing target.\n'));
+  });
+
+  it('skips unknown generated sibling rows without changing their hashes', async () => {
+    fs.writeFileSync(path.join(tmpDir, 'docs', 'api.md'), '# API\n\nGenerated.\n\n# New\n\nUnregistered section.\n');
+    upsertDocSection(db, { id: docId, file: 'docs/api.md', anchor: '', doc_type: 'generated', content_hash: 'h', status: 'stale' });
+    createMapping(db, { symbol_id: symId, doc_id: docId, rel_type: 'generates' });
+    mockUpdateGeneratedDoc.mockReturnValue({ success: true, output: 'ok' });
+    const result = await syncSymbol(db, autoConfig, symId, tmpDir);
+    expect(result.docsUpdated).toContain('docs/api.md');
+    expect(result.updatedDocIds).toEqual([docId]);
   });
 
   it('treats a doc path that became a directory as unreadable (no hash refresh)', async () => {

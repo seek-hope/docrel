@@ -19,6 +19,8 @@ export interface DocScanReport {
    *  NOT in this list (failed reads, ignored files) must be kept, otherwise
    *  a transient parser failure would mass-delete sections. */
   parsedFiles: string[];
+  /** False when traversal was truncated or any configured document failed. */
+  complete: boolean;
 }
 
 const MAX_FILES = 5000;
@@ -30,12 +32,25 @@ const MAX_FILES = 5000;
 export async function scanDocs(
   docDirs: string[],
   projectRoot: string,
+  classification: { generated?: string[]; architecture?: string[] } = {},
 ): Promise<{ sections: ParsedDocSection[]; report: DocScanReport }> {
   const sections: ParsedDocSection[] = [];
   const failedFiles: string[] = [];
   const skippedMissing: string[] = [];
   const parsedFiles: string[] = [];
+  let complete = true;
   let totalFiles = 0;
+  const matches = (file: string, prefix: string): boolean => {
+    const normalizedFile = path.normalize(file);
+    const normalizedPrefix = path.normalize(prefix).replace(/[\\/]+$/, '');
+    return normalizedFile === normalizedPrefix || normalizedFile.startsWith(normalizedPrefix + path.sep);
+  };
+  const classify = (file: string, parsed: ParsedDocSection[]): ParsedDocSection[] => {
+    const docType = classification.generated?.some((prefix) => matches(file, prefix)) ? 'generated'
+      : classification.architecture?.some((prefix) => matches(file, prefix)) ? 'architecture'
+        : 'standalone';
+    return parsed.map((section) => ({ ...section, doc_type: docType }));
+  };
 
   for (const docDir of docDirs) {
     const absDir = path.resolve(projectRoot, docDir);
@@ -88,7 +103,7 @@ export async function scanDocs(
         if (getParser(path.extname(absDir).toLowerCase())) {
           const parsed = parseFile(absDir, projectRoot);
           if (parsed) {
-            sections.push(...parsed);
+            sections.push(...classify(relPath, parsed));
             parsedFiles.push(relPath);
           } else {
             // A configured doc file that fails to parse IS a failure, same as
@@ -104,15 +119,17 @@ export async function scanDocs(
     if (!stat.isDirectory()) continue;
 
     // Recursively walk directory
-    const files = collectDocFiles(absDir, projectRoot);
+    const collection = collectDocFiles(absDir, projectRoot);
+    complete = complete && collection.complete;
+    const files = collection.files;
     const reportProgress = createProgressReporter(files.length, `Scanning docs in ${docDir}`);
     for (const file of files) {
-      if (totalFiles >= MAX_FILES) break;
+      if (totalFiles >= MAX_FILES) { complete = false; break; }
       totalFiles++;
       reportProgress(totalFiles);
       const parsed = parseFile(file, projectRoot);
       if (parsed) {
-        sections.push(...parsed);
+        sections.push(...classify(path.relative(projectRoot, file), parsed));
         parsedFiles.push(path.relative(projectRoot, file));
       } else {
         failedFiles.push(path.relative(projectRoot, file));
@@ -122,7 +139,7 @@ export async function scanDocs(
 
   return {
     sections,
-    report: { totalSections: sections.length, totalFiles, failedFiles, skippedMissing, parsedFiles },
+    report: { totalSections: sections.length, totalFiles, failedFiles, skippedMissing, parsedFiles, complete: complete && failedFiles.length === 0 },
   };
 }
 
@@ -175,25 +192,27 @@ function parseFile(absPath: string, projectRoot: string): ParsedDocSection[] | n
 }
 
 /** Collect all doc files recursively. Skips hidden dirs, common non-doc dirs, and .docrelayignore patterns. */
-function collectDocFiles(dir: string, projectRoot: string): string[] {
+function collectDocFiles(dir: string, projectRoot: string): { files: string[]; complete: boolean } {
   const result: string[] = [];
+  let complete = true;
   const supportedExts = new Set([
     '.md', '.mdx', '.rst', '.adoc', '.asciidoc', '.html', '.htm',
   ]);
 
   const stack: string[] = [dir];
   const seenDirs = new Set<string>();
-  while (stack.length > 0 && result.length < MAX_FILES) {
+  while (stack.length > 0 && result.length <= MAX_FILES) {
     const current = stack.pop()!;
     let entries: fs.Dirent[];
     try {
       entries = fs.readdirSync(current, { withFileTypes: true });
     } catch (err: any) {
       console.warn(`DocRelay: cannot read directory ${path.relative(projectRoot, current)}:`, err instanceof Error ? err.message : err);
+      complete = false;
       continue;
     }
     for (const entry of entries) {
-      if (result.length >= MAX_FILES) break;
+      if (result.length > MAX_FILES) break;
       const fullPath = path.join(current, entry.name);
       const relPath = path.relative(projectRoot, fullPath);
       if (entry.isDirectory()) {
@@ -206,7 +225,7 @@ function collectDocFiles(dir: string, projectRoot: string): string[] {
         // Resolve symlinks to detect directory cycles (entry.isDirectory()
         // follows symlinks). Track real paths to prevent infinite loops.
         let realPath: string;
-        try { realPath = fs.realpathSync(fullPath); } catch { continue; }
+        try { realPath = fs.realpathSync(fullPath); } catch { complete = false; continue; }
         if (seenDirs.has(realPath)) continue;
         seenDirs.add(realPath);
         // Push the canonical (real) path, not the lexical path. Between
@@ -224,5 +243,9 @@ function collectDocFiles(dir: string, projectRoot: string): string[] {
     }
   }
 
-  return result;
+  if (result.length > MAX_FILES) {
+    complete = false;
+    result.length = MAX_FILES;
+  }
+  return { files: result, complete };
 }

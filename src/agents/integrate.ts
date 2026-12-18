@@ -44,8 +44,8 @@ reference the modified code.
 ### Available MCP Tools
 | Tool | Purpose |
 |------|---------|
-| \`docrelay_status\` | Overall health dashboard (symbols, docs, sync %) |
-| \`docrelay_check\` | Find stale documentation sections |
+| \`docrelay_status\` | Coverage, local sync, and durable verification |
+| \`docrelay_check\` | Verify current docs against the accepted baseline |
 | \`docrelay_impact\` | Show docs affected by changed files |
 | \`docrelay_sync\` | Sync docs for a specific symbol |
 | \`docrelay_link\` | Create or delete symbol-to-doc mappings |
@@ -54,9 +54,9 @@ reference the modified code.
 
 ### CLI Quick Reference
 \`\`\`
-doc-relay status              # Health dashboard
-doc-relay check               # Find stale docs
-doc-relay check --strict      # Exit 1 if any stale docs
+doc-relay status              # Coverage and verification
+doc-relay check --fresh       # Verify current worktree
+doc-relay check --strict --fresh # Gate unreviewed drift
 doc-relay impact src/foo.ts   # What docs are affected?
 doc-relay sync --symbol <id>  # Sync docs for a symbol
 doc-relay scan                # Rescan codebase
@@ -75,15 +75,15 @@ in sync as the codebase evolves.
 
 - At session start, run \`doc-relay status\` to see documentation health.
 - After code changes, run \`doc-relay impact <file>\` to check affected docs.
-- Run \`doc-relay check --strict\` before committing to catch stale docs.
+- Run \`doc-relay check --strict --fresh\` before committing to verify the accepted baseline.
 - Prefer the \`docrelay_*\` MCP tools when connected (status, check, impact,
   sync, scan, review) over shelling out.
 
 ### CLI Quick Reference
 \`\`\`
-doc-relay status              # Health dashboard
-doc-relay check               # Find stale docs
-doc-relay check --strict      # Exit 1 if any stale docs
+doc-relay status              # Coverage and verification
+doc-relay check --fresh       # Verify current worktree
+doc-relay check --strict --fresh # Gate unreviewed drift
 doc-relay impact src/foo.ts   # What docs are affected?
 doc-relay sync --symbol <id>  # Sync docs for a symbol
 doc-relay scan                # Rescan codebase
@@ -114,9 +114,9 @@ Already added to your \`opencode.json\`:
 
 ### CLI Quick Reference
 \`\`\`
-doc-relay status              # Health dashboard
-doc-relay check               # Find stale docs
-doc-relay check --strict      # Exit 1 if any stale docs
+doc-relay status              # Coverage and verification
+doc-relay check --fresh       # Verify current worktree
+doc-relay check --strict --fresh # Gate unreviewed drift
 doc-relay impact src/foo.ts   # What docs are affected?
 doc-relay sync --symbol <id>  # Sync docs for a symbol
 doc-relay scan                # Rescan codebase
@@ -138,9 +138,9 @@ alias docrelay='npx -y doc-relay'
 ## Commands
 | Command | Purpose |
 |---------|---------|
-| \`doc-relay status\` | Health dashboard |
-| \`doc-relay check\` | Find stale docs |
-| \`doc-relay check --strict\` | Exit 1 if any stale |
+| \`doc-relay status\` | Coverage and verification |
+| \`doc-relay check --fresh\` | Verify current worktree |
+| \`doc-relay check --strict --fresh\` | Gate unreviewed drift |
 | \`doc-relay impact <file>\` | Docs affected by change |
 | \`doc-relay sync --symbol <id>\` | Sync docs for symbol |
 | \`doc-relay scan\` | Rescan codebase |
@@ -176,13 +176,13 @@ alias docrelay='npx -y doc-relay'
 ### 3. Recommended Workflow
 - At session start, run \`doc-relay status\` to see documentation health
 - After code changes, run \`doc-relay impact <file>\` to check affected docs
-- Run \`doc-relay check --strict\` before committing to catch stale docs
+- Run \`doc-relay check --strict --fresh\` before committing to verify the accepted baseline
 
 ## Available Tools
 | Tool | Purpose |
 |------|---------|
-| \`docrelay_status\` | Health dashboard |
-| \`docrelay_check\` | Find stale docs |
+| \`docrelay_status\` | Coverage and verification |
+| \`docrelay_check\` | Verify against accepted baseline |
 | \`docrelay_impact\` | Docs affected by changed files |
 | \`docrelay_sync\` | Sync docs for a symbol |
 | \`docrelay_link\` | Map symbols to docs |
@@ -191,9 +191,9 @@ alias docrelay='npx -y doc-relay'
 
 ## CLI Commands
 \`\`\`
-doc-relay status              # Health dashboard
-doc-relay check               # Find stale docs
-doc-relay check --strict      # Exit 1 if stale (good for CI)
+doc-relay status              # Coverage and verification
+doc-relay check --fresh       # Verify current worktree
+doc-relay check --strict --fresh # Gate unreviewed drift
 doc-relay impact src/foo.ts   # Impact analysis
 doc-relay sync --symbol <id>  # Sync docs
 doc-relay scan                # Rescan
@@ -566,8 +566,8 @@ in \`${mcpRelPath}\`.
 ### Available MCP Tools
 | Tool | Purpose |
 |------|---------|
-| \`docrelay_status\` | Overall health dashboard |
-| \`docrelay_check\` | Find stale documentation sections |
+| \`docrelay_status\` | Coverage and durable verification |
+| \`docrelay_check\` | Verify current docs against the accepted baseline |
 | \`docrelay_impact\` | Show docs affected by changed files |
 | \`docrelay_sync\` | Sync docs for a specific symbol |
 | \`docrelay_link\` | Create or delete symbol-to-doc mappings |
@@ -576,9 +576,9 @@ in \`${mcpRelPath}\`.
 
 ### CLI Quick Reference
 \`\`\`
-doc-relay status              # Health dashboard
-doc-relay check               # Find stale docs
-doc-relay check --strict      # Exit 1 if stale (good for CI)
+doc-relay status              # Coverage and verification
+doc-relay check --fresh       # Verify current worktree
+doc-relay check --strict --fresh # Gate unreviewed drift
 doc-relay impact src/foo.ts   # Impact analysis
 doc-relay sync --symbol <id>  # Sync docs
 doc-relay scan                # Rescan

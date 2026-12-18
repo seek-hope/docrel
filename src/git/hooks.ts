@@ -204,7 +204,7 @@ exit 1
   const preCommitScript = `#!/bin/sh
 # DocRelay pre-commit hook
 HOOK=pre-commit
-${failOpenGuard}${docrelayQuoted} check --strict
+${failOpenGuard}${docrelayQuoted} check --strict --fresh
 rc=$?
 # Exit 2 = infrastructure error (locked/corrupt DB): not a staleness verdict.
 if [ $rc -eq 2 ]; then
@@ -231,7 +231,7 @@ exit 0
   const prePushScript = `#!/bin/sh
 # DocRelay pre-push hook
 HOOK=pre-push
-${failOpenGuard}${docrelayQuoted} check --strict
+${failOpenGuard}${docrelayQuoted} check --strict --fresh
 rc=$?
 # Exit 2 = infrastructure error (locked/corrupt DB): not a staleness verdict.
 if [ $rc -eq 2 ]; then

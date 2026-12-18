@@ -1,6 +1,6 @@
 import type Database from 'better-sqlite3';
 
-export const SCHEMA_VERSION = 6;
+export const SCHEMA_VERSION = 8;
 
 export function runMigrations(db: Database.Database): void {
   const currentVersion = db.pragma('user_version', { simple: true }) as number;
@@ -21,6 +21,7 @@ export function runMigrations(db: Database.Database): void {
         location      TEXT NOT NULL DEFAULT '',
         signature     TEXT NOT NULL DEFAULT '',
         raw_signature TEXT NOT NULL DEFAULT '',
+        body_hash     TEXT NOT NULL DEFAULT '',
         metadata      TEXT NOT NULL DEFAULT '{}',
         created_at    TEXT NOT NULL DEFAULT (datetime('now')),
         updated_at    TEXT NOT NULL DEFAULT (datetime('now'))
@@ -58,7 +59,7 @@ export function runMigrations(db: Database.Database): void {
         id            INTEGER PRIMARY KEY AUTOINCREMENT,
         timestamp     TEXT NOT NULL DEFAULT (datetime('now')),
         symbol_id     TEXT NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
-        change_type   TEXT NOT NULL CHECK(change_type IN ('signature_changed','moved','renamed','deleted','created')),
+        change_type   TEXT NOT NULL CHECK(change_type IN ('signature_changed','implementation_changed','moved','renamed','deleted','created')),
         old_sig       TEXT NOT NULL DEFAULT '',
         new_sig       TEXT NOT NULL DEFAULT '',
         affected_docs TEXT NOT NULL DEFAULT '[]',
@@ -89,6 +90,18 @@ export function runMigrations(db: Database.Database): void {
 
       CREATE INDEX IF NOT EXISTS idx_review_history_symbol ON review_history(symbol_id);
       CREATE INDEX IF NOT EXISTS idx_review_history_created ON review_history(created_at);
+
+      CREATE TABLE IF NOT EXISTS symbol_aliases (
+        old_id      TEXT PRIMARY KEY,
+        symbol_id   TEXT NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+        created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+      CREATE INDEX IF NOT EXISTS idx_symbol_aliases_symbol ON symbol_aliases(symbol_id);
+      CREATE TABLE IF NOT EXISTS doc_aliases (
+        old_id      TEXT PRIMARY KEY,
+        doc_id      TEXT NOT NULL,
+        created_at  TEXT NOT NULL DEFAULT (datetime('now'))
+      );
     `);
 
     // Add raw_signature column for existing V0/V1 databases.
@@ -113,6 +126,37 @@ export function runMigrations(db: Database.Database): void {
       } catch (err: any) {
         const cols = db.prepare('PRAGMA table_info(mappings)').all() as Array<{ name: string }>;
         if (!cols.some(c => c.name === 'confidence')) throw err;
+      }
+    }
+
+    if (currentVersion < 7) {
+      try {
+        db.exec("ALTER TABLE symbols ADD COLUMN body_hash TEXT NOT NULL DEFAULT ''");
+      } catch (err: any) {
+        const cols = db.prepare('PRAGMA table_info(symbols)').all() as Array<{ name: string }>;
+        if (!cols.some(c => c.name === 'body_hash')) throw err;
+      }
+    }
+
+    if (currentVersion < 7) {
+      const logSchema = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'changelog'").get() as { sql: string } | undefined;
+      if (logSchema?.sql && !logSchema.sql.includes("'implementation_changed'")) {
+        db.exec(`
+          ALTER TABLE changelog RENAME TO changelog_v6;
+          CREATE TABLE changelog (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            timestamp TEXT NOT NULL DEFAULT (datetime('now')),
+            symbol_id TEXT NOT NULL REFERENCES symbols(id) ON DELETE CASCADE,
+            change_type TEXT NOT NULL CHECK(change_type IN ('signature_changed','implementation_changed','moved','renamed','deleted','created')),
+            old_sig TEXT NOT NULL DEFAULT '', new_sig TEXT NOT NULL DEFAULT '',
+            affected_docs TEXT NOT NULL DEFAULT '[]',
+            sync_status TEXT NOT NULL DEFAULT 'pending' CHECK(sync_status IN ('pending','applied','failed'))
+          );
+          INSERT INTO changelog SELECT * FROM changelog_v6;
+          DROP TABLE changelog_v6;
+          CREATE INDEX idx_changelog_symbol ON changelog(symbol_id);
+          CREATE INDEX idx_changelog_status ON changelog(sync_status);
+        `);
       }
     }
 
