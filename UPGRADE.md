@@ -8,7 +8,7 @@
 
 - 54 TypeScript source files, ~16,650 lines (ES2023, NodeNext, pure ESM)
 - 72 test files, **1405 tests**, coverage 95.10/88.48/96.35/96.76
-  (stmts/branch/funcs/lines, ratcheting CI gate)
+  (stmts/branch/funcs/lines, ratcheting CI gate on Node 22/24/26)
 - MCP server (18 tools, in-process testable via `createDocrelayServer`)
   + CLI (26 commands, thin shim → `cli-main`)
 - Git hooks (pre-commit, post-commit, pre-push, prepare-commit-msg)

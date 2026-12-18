@@ -245,7 +245,7 @@ doc-relay export-mappings
 
 **可以自定义同步策略吗？** 可以。每种文档类型有独立策略：`auto_update`、`mark_stale`、`prompt`、`ignore`。
 
-**能用于生产环境吗？** DocRelay 目前处于 beta 阶段（v0.3.x）。DB 层、MCP Server、CLI、git hooks 和 watch 模式共有 1,405 个自动化测试（语句覆盖率 >95%），在 CI（Node 22/24）中持续运行。超大规模仓库的性能优化和更多语言生态的测试仍在推进中。
+**能用于生产环境吗？** DocRelay 目前处于 beta 阶段（v0.3.x）。DB 层、MCP Server、CLI、git hooks 和 watch 模式共有 1,405 个自动化测试（语句覆盖率 >95%），在 CI（Node 22/24/26）中持续运行。超大规模仓库的性能优化和更多语言生态的测试仍在推进中。
 
 ## 参与贡献
 

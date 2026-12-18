@@ -296,7 +296,7 @@ doc-relay export-mappings
 
 **Can I customize sync behavior?** Yes. Each doc type (inline, standalone, generated, architecture) has its own strategy in `.docrelay/config.yaml` — choose between `auto_update`, `mark_stale`, `prompt`, or `ignore`.
 
-**Is this ready for production?** DocRelay is beta-quality (v0.3.x). The DB layer, MCP server, CLI, git hooks, and watch mode are covered by an extensive automated test suite (1,405 tests, >95% statement coverage) and run in CI on Node 22/24. Areas still maturing: performance at very large scale and broader language ecosystem testing.
+**Is this ready for production?** DocRelay is beta-quality (v0.3.x). The DB layer, MCP server, CLI, git hooks, and watch mode are covered by an extensive automated test suite (1,405 tests, >95% statement coverage) and run in CI on Node 22/24/26. Areas still maturing: performance at very large scale and broader language ecosystem testing.
 
 ## Contributing
 

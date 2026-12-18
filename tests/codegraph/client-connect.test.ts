@@ -469,6 +469,9 @@ describe('isAvailable', () => {
 
   it('closes a partially connected client and transport after connect failure', async () => {
     sdkMock.connectImpl.current = () => Promise.reject(new Error('handshake failed'));
+    sdkMock.lastClient = null;
+    sdkMock.lastTransport = null;
+    vi.mocked(fs.statSync).mockImplementation(fsMock.realStatSync);
     const cg = new CodegraphClient('codegraph');
     poke(cg)._preflightResult = null;
     await expect(cg.isAvailable()).resolves.toBe(false);

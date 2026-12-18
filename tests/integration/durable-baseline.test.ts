@@ -644,15 +644,19 @@ describe('real CLI durable baseline workflow', () => {
     fs.mkdirSync(path.join(root, 'docs', 'generated'), { recursive: true });
     fs.writeFileSync(path.join(root, 'src', 'login.ts'), 'export function login(user: string): boolean {\n  return user.length > 0;\n}\n');
     fs.writeFileSync(path.join(root, 'docs', 'generated', 'api.md'), '# login\n\n`login(user: string): boolean`\n\n# other\n\nOriginal other.\n');
-    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { 'docs:generate': "node -e \"require('fs').writeFileSync('docs/generated/api.md', '# login\\n\\n`login(user: string, extra: number): boolean`\\n\\n# other\\n\\nRegenerated other.\\n')\"" } }));
+    fs.writeFileSync(path.join(root, 'generate-docs.cjs'), "require('node:fs').writeFileSync('docs/generated/api.md', '# login\\n\\n`login(user: string, extra: number): boolean`\\n\\n# other\\n\\nRegenerated other.\\n');\n");
+    fs.writeFileSync(path.join(root, 'package.json'), JSON.stringify({ scripts: { 'docs:generate': 'node generate-docs.cjs' } }));
     fs.appendFileSync(path.join(root, '.docrelay', 'config.yaml'), 'generated_docs: [docs/generated]\n');
     expect(run(['scan']).status).toBe(0);
     expect(run(['check', '--accept']).status).toBe(0);
     fs.writeFileSync(path.join(root, 'src', 'login.ts'), 'export function login(user: string, extra: number): boolean {\n  return user.length > 0;\n}\n');
     expect(run(['check', '--strict', '--fresh']).status).toBe(1);
-    expect(run(['sync', '--symbol', 'login']).status).toBe(0);
+    const synced = run(['sync', '--symbol', 'login']);
+    expect(synced.status, synced.stdout + synced.stderr).toBe(0);
+    const generated = fs.readFileSync(path.join(root, 'docs', 'generated', 'api.md'), 'utf8');
+    expect(generated, synced.stdout + synced.stderr).toBe('# login\n\n`login(user: string, extra: number): boolean`\n\n# other\n\nRegenerated other.\n');
     const replay = run(['check', '--strict', '--fresh']);
-    expect(replay.status, replay.stdout + replay.stderr).toBe(0);
+    expect(replay.status, replay.stdout + replay.stderr + synced.stdout + synced.stderr).toBe(0);
   });
 
   it('updates arrow-function standalone signatures', { timeout: 120_000 }, () => {

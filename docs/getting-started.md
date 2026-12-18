@@ -6,7 +6,7 @@ between them are foreign keys with CASCADE behavior.
 
 ## Prerequisites
 
-- **Node.js ≥ 22.12**
+- **Node.js ≥ 22.12**; CI verifies the current Node 22, 24, and 26 release lines
 - A git repository (DocRelay stores its database at `.git/docrelay.db`)
 - Optional: [Codegraph](https://github.com/colbymchenry/codegraph) for
   richer symbol tracking. Without it, DocRelay falls back to its builtin
